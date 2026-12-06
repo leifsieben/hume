@@ -165,7 +165,22 @@ SHORT = {"ecfp_r2": "ECFP", "hume": "HUME_full", "hume_408": "HUME_small",
          "hume_no_new": "HUME_no_new", "chemprop": "chemprop",
          "chemberta": "ChemBERTa", "chemeleon": "CheMeleon",
          "rdkit_desc": "+RDKit", "mordred_desc": "+Mordred", "mordred": "+all desc"}
-BUDGET_LABEL = {"cpu": "16 vCPU", "gpu": "1 GPU + 4 vCPU"}
+#: "CPU" RATHER THAN "vCPU" (Leif 2026-12-06). The counts stay, because the GPU box having
+#: only FOUR of them is the whole explanation for chemprop being SLOWER there than on the CPU
+#: box -- see the chemprop note above. Dropping the counts would have left that result looking
+#: like a measurement error. The "v" goes because it is AWS's word for a hyperthread and the
+#: plate is not about AWS; every number here was measured on a 4xlarge either way, which the
+#: caption states.
+#:
+#: THE GPU STRING HAS NO SPACES AROUND ITS PLUS, AND THAT IS LOAD-BEARING. These labels are
+#: centred on their band, but the GPU band is only three bars wide and the text is wider than
+#: it, so the label overflows both sides; with "1 GPU + 4 CPU" the left overflow crossed the
+#: dashed divider between the two hardware groups. Closing the two spaces pulls it clear while
+#: keeping it centred, where anchoring it to the divider instead would have left it
+#: permanently off-centre over its own bars. The clearance is small: a larger tick size, a
+#: different font, or a fourth GPU arm will collide again, and at that point anchor it rather
+#: than shaving more characters off a label that still has to be read.
+BUDGET_LABEL = {"cpu": "16 CPU", "gpu": "1 GPU+4 CPU"}
 
 
 def _group_header(ax, groups):
