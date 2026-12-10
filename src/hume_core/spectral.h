@@ -1,122 +1,4 @@
-// The 65 matrix-spectral columns: one eigensolver, eight matrices, eleven Burden diagonals.
-//
-//   SpAbs/SpMax/SpDiam/SpMAD/VE1-3/VR1-3  _A        adjacency matrix          10
-//   BCUT{c,dv,d,s,Z,v,se,pe,are,p,i}-1h/l           Burden matrix             20
-//   SpAbs/SpDiam/SpMAD/SM1/VE1-2/VR1-3    _Dz*      Barysz matrix x 6 props   30
-//   SpAbs/SpDiam/SpMAD/VE1-2              _D        topological distance       5
-//
-// SPECIFICATION: mordred 1.2.0 `_matrix_attributes.py` (the ten aggregators), `BCUT.py`,
-// `BaryszMatrix.py`, `AdjacencyMatrix.py`, `DistanceMatrix.py`, `_graph_matrix.py` and
-// `_atomic_property.py`, plus networkx 2.8.8 `floyd_warshall_numpy` and numpy 1.26's pairwise
-// summation. Every one of those was read; nothing here is from memory.
-//
-// ------------------------------------------------------------------------------------------
-// WHAT IS REUSED RATHER THAN REBUILT
-// ------------------------------------------------------------------------------------------
-//
-//   cpp/eigen_small.h   Householder tridiagonalisation (dsytd2, UPLO='U') + the Pal-Walker-Kahan
-//                       QL/QR sweep (dsterf). BCUT2D already runs it; this header calls the SAME
-//                       two stages, but keeps the WHOLE `d` array instead of only its two
-//                       extremes, because SpAbs/SpMAD are functions of the entire spectrum.
-//                       `hume_eig::extremal()` is used unchanged where only the extremes are
-//                       wanted -- that is all 20 BCUT columns.
-//   cpp/lu_small.h      reference dgetf2/dgetrs. The leading EIGENVECTOR (VE1/VR1 need it, and
-//                       eigen_small returns eigenvalues only) comes from two steps of inverse
-//                       iteration on the dense M - lambda*I. This costs n^3/3 against the
-//                       reduction's 4n^3/3 and needs no second solver; writing a dstein-style
-//                       tridiagonal inverse iteration plus a dormtr back-transform would have
-//                       been a fourth linear-algebra kernel in the repository for no measured
-//                       gain. NO NEW EIGENSOLVER IS ADDED BY THIS FILE.
-//   cpp/ac_weights.h    all twelve mordred AtomicProperty getters, already verified bitwise by
-//                       cpp/verify_ac.py. `explicit_hydrogens` is False for every descriptor
-//                       here, so the SAME function is called on the heavy-atom graph: `d` is
-//                       then the heavy degree and `dv`'s h is GetTotalNumHs() alone, which is
-//                       exactly what mordred computes when its Context hands over RemoveHs(m).
-//   topomisc.h          npPairwiseSum, the numpy 1.26 DOUBLE_pairwise_sum transliteration. Every
-//                       SpAbs, SpMAD, SM1 and VE1 here is an `ndarray.sum()` or an `np.trace()`
-//                       -- 25 of the 65 columns directly, plus the 6 derived from a VE1 -- and
-//                       none of them is bit-exact unless that association is reproduced. The six
-//                       SM1 columns ARE bit-exact, which is what shows the transliteration is
-//                       right. There is one copy of it in the repository and this includes it
-//                       rather than making a second.
-//
-// LANCZOS IS NOT USED, and the reason is measured rather than assumed: it was tried for BCUT2D
-// and is 0.10x-0.63x the speed of the dense path at EVERY molecular size, with accuracy failing
-// exactly where the speedup would have arrived. See the long note above bcut2d() in
-// hume_blocks.h. Nothing about this family changes that arithmetic -- and seven of these
-// matrices want the FULL spectrum, which Lanczos does not cheaply give.
-//
-// ------------------------------------------------------------------------------------------
-// THE SEVEN UPSTREAM FACTS THAT ARE NOT GUESSABLE
-// ------------------------------------------------------------------------------------------
-//
-// 1. EVERY COLUMN HERE IS NaN ON A DISCONNECTED MOLECULE. `MatrixAttributeBase` and `BCUTBase`
-//    both set `require_connected = True`, and mordred's calculator short-circuits on
-//    `n_frags != 1` BEFORE calculate() runs. 104 of the 20,000 corpus molecules are salts and
-//    every one of these 65 cells is missing for them. The fragment count is derived here by one
-//    BFS over the heavy-atom graph rather than carried across the boundary as a new field; see
-//    `n_fragments` for why that cannot disagree with `Chem.GetMolFrags`, and for the check.
-//
-// 2. mordred's BURDEN MATRIX IS DENSE. `mat = 0.001 * np.ones((N, N))` -- every NON-bonded pair
-//    is 0.001, not zero, and only then are the bonded pairs overwritten with
-//    `GetBondTypeAsDouble()/10 (+0.01 if either end has degree 1)` and the diagonal with the
-//    atomic property. This is NOT RDKit's BCUT2D Burden matrix (which is sparse, and whose
-//    off-diagonal is a different function of the bond order); the two families share a name and
-//    a paper and nothing else. hume_blocks.h's `bcut2d` is RDKit's and stays untouched.
-//
-// 3. mordred SOLVES THE SYMMETRIC BURDEN MATRIX WITH `np.linalg.eig`, THE UNSYMMETRIC SOLVER
-//    (dgeev, Hessenberg + Francis QR), and then takes `.real`. That is a quirk -- deterministic,
-//    same answer every time -- but it is NOT reproducible from outside: dgeev's rounding is not
-//    a function anyone can transliterate. This header runs the symmetric path (dsytd2 + dsterf)
-//    instead. Measured over all 20,000 molecules against a float64 mordred run: every one of the
-//    20 BCUT columns agrees to better than 1e-9 relative on every cell mordred defines, worst
-//    single cell 2.6e-12 (BCUTdv-1l), typical 1e-14.
-//
-// 4. THE BARYSZ OFF-DIAGONAL IS A FLOYD-WARSHALL SUM, AND THE ORDER OF THAT SUM IS PART OF THE
-//    ANSWER. mordred hands the weighted graph to networkx's `floyd_warshall_numpy`, whose entire
-//    body is
-//        A = to_numpy_array(G, nonedge=inf); fill_diagonal(A, 0)
-//        for i in range(n): A = np.minimum(A, A[i, :][None, :] + A[:, i][:, None])
-//    Every entry is a sum of edge weights accumulated by that specific k-loop, so a Dijkstra
-//    that finds the same path can still round differently. `floyd_warshall` below is that loop,
-//    in that order. (Doing it in place is safe and is not an approximation: at step k, row k and
-//    column k are provably unchanged by their own update because A[k][k] == 0.)
-//
-// 5. THE BARYSZ DIAGONAL IS WRITTEN AFTER THE SHORTEST PATHS, NOT BEFORE. `np.fill_diagonal(sp,
-//    [1.0 - C/P[i]])` runs on the finished distance matrix, so the paths were computed with a
-//    zero diagonal and the diagonal never participates in them. Getting this backwards changes
-//    every off-diagonal entry of a molecule containing a heteroatom.
-//
-// 6. `rethrow_zerodiv` IS `np.errstate(divide="raise", invalid="raise")`, AND IT DECIDES THREE
-//    COLUMNS' NaNs. Barysz's edge weight `C*C/(P_i*P_j*pi)` is inside it, so a property that is
-//    zero on any bonded atom makes the WHOLE Barysz family missing for that molecule rather
-//    than infinite. VE3 and VR3 are `np.log(0.1*A*VE1)` inside it, so VE1 == 0 is a MISSING
-//    VALUE and not -inf -- which is exactly why VR3_A has one more NaN in the corpus than VR1_A
-//    does (one single-atom molecule, no bonds, VR1 = 0.0). VR1 itself is NOT inside it, so a
-//    negative eigenvector product there gives NaN and a zero gives +inf, both silently.
-//
-// 7. `np.linalg.eigh` RETURNS EIGENVALUES ASCENDING, and SpAbs / SpMAD are numpy `.sum()` calls
-//    over arrays in that order. The spectrum is therefore SORTED here before it is summed, even
-//    though SpAbs is mathematically order-free: pairwise summation is not.
-//
-// ------------------------------------------------------------------------------------------
-// THE ONE INPUT THIS HEADER CANNOT GET FROM TODAY'S BOUNDARY
-// ------------------------------------------------------------------------------------------
-//
-// mordred's `c` property on the HEAVY-atom graph is
-//     GetDoubleProp("_GasteigerCharge") + GetDoubleProp("_GasteigerHCharge")
-// -- the charge of the atom PLUS the charge RDKit assigned to its implicit hydrogens. `Mol.gast`
-// in hume_blocks.h and `atom_d` column 1 in bindings.cpp carry `_GasteigerCharge` ALONE, which
-// differs by up to 0.30 per atom (aspirin's carboxyl O: -0.4775 against -0.1809). The
-// Autocorrelation `c` weight does not want the sum -- it runs on AddHs(m), where every hydrogen
-// is its own atom and `_GasteigerHCharge` is cleared -- so nothing in HUME has needed it before.
-//
-// `Mol.at[i].c` here is the SUM, and the caller must supply it. `AC_C_MISSING` marks "RDKit
-// could not charge this molecule", which is ac_weights.h's own existing convention and turns
-// into the NaN that makes BCUTc-1h/-1l missing, exactly as mordred's AtomicProperty.calculate()
-// does. The blob already carries `_GasteigerHCharge` (`_PICKLE_FLAGS` includes ComputedProps
-// precisely because `_GasteigerCharge` is a computed property, and the H charge rides along);
-// molpickle.h's reader skips it today. See NOTES_spectral.md for the exact change.
+// Matrix-spectral descriptors with shared eigensolver workspaces.
 #pragma once
 
 #include <algorithm>
@@ -125,10 +7,10 @@
 #include <limits>
 #include <vector>
 
-#include "../../cpp/ac_weights.h"   // AtomRec, ac_weights(), the AC_* element tables, NW
+#include "ac_weights.h"   // AtomRec, ac_weights(), the AC_* element tables, NW
 #include <initializer_list>
-#include "../../cpp/eigen_small.h"  // hume_eig::{Work, sytd2_upper, sterf_min_max, extremal}
-#include "../../cpp/lu_small.h"     // hume_lin::{getf2, getrs_n}
+#include "eigen_small.h"  // hume_eig::{Work, sytd2_upper, sterf_min_max, extremal}
+#include "lu_small.h"     // hume_lin::{getf2, getrs_n}
 #include "topomisc.h"               // topomisc::npPairwiseSum -- numpy's association
 
 namespace spectral {

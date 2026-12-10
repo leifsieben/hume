@@ -1,72 +1,4 @@
-// The VSA-binning descriptor family, header-only C++17.
-//
-// WHAT THIS COMPUTES -- 62 of the 865, plus four more that dedupe dropped but that fall out of
-// the same pass for free:
-//
-//     SlogP_VSA1-12   SMR_VSA1-10   PEOE_VSA1-14   EState_VSA1-11   VSA_EState1-10
-//     MolLogP  MolMR  TPSA  TopoPSA  LabuteASA
-//     MaxEStateIndex  MinEStateIndex  MaxAbsEStateIndex  MinAbsEStateIndex
-//
-// THEY ARE ONE MECHANISM, NOT SEVEN.  Every `*_VSA` column is the same three lines: take a
-// per-atom CONTRIBUTION vector, take a per-atom PROPERTY vector, and for each atom add the
-// contribution into the bucket the property falls in.  Only the (contribution, property, edges)
-// triple changes:
-//
-//     column          contribution         property            edges
-//     SlogP_VSA*      Labute ASA           Crippen logP        LOGP_BINS   (11 -> 12 bins)
-//     SMR_VSA*        Labute ASA           Crippen MR          MR_BINS     ( 9 -> 10 bins)
-//     PEOE_VSA*       Labute ASA           Gasteiger charge    CHG_BINS    (13 -> 14 bins)
-//     EState_VSA*     Labute ASA           E-state index       ESTATE_BINS (10 -> 11 bins)
-//     VSA_EState*     E-state index        Labute ASA          VSA_BINS    ( 9 -> 10 bins)
-//
-// The last row is not a typo: VSA_EState swaps the roles, summing E-STATE into bins of SURFACE
-// AREA.  rdkit/Chem/EState/EState_VSA.py has the two loops side by side and they differ only in
-// which vector is indexed by which.
-//
-// WHICH SIDE OF A BIN EDGE.  Both implementations agree, and both are "upper": RDKit's C++
-// (Code/GraphMol/Descriptors/MolSurf.cpp, assignContribsToBins) uses
-//     std::upper_bound(bins.begin(), bins.end(), bVal) - bins.begin()
-// and RDKit's Python (MolSurf.py, EState_VSA.py) uses `bisect.bisect_right(bins, prop)`, which
-// is the same function.  So a value sitting EXACTLY on an edge goes into the HIGHER bin -- the
-// same convention as numpy.digitize(right=False), which is worth stating because the opposite
-// convention is equally common and the difference is invisible until it isn't.  This is not
-// hypothetical here: the Wildman-Crippen table contains four rows whose logP contribution is
-// EXACTLY 0.0 (C2 `[CH](C)(C)C`, C2 `[C](C)(C)(C)C`, C14 `[c][#9]`, C17 `[c][#53]`) and 0.0 is
-// an edge of LOGP_BINS, so every branched aliphatic carbon and every aryl fluoride in the corpus
-// is an on-edge test.  cpp/verify_vsa.py counts them.
-//
-// AND THE OTHER HALF OF THE EDGE QUESTION, which is what happens to an atom NEAR an edge.  A
-// last-ULP wobble in a per-atom contribution is harmless as a number and lethal as a bin
-// assignment: crossing an edge moves a whole atom's surface area from one column to the next.
-// Measured rather than assumed -- 3,000 molecules x 3 random renumberings (with SanitizeMol
-// after Chem.RenumberAtoms, which otherwise hands back uninitialised RingInfo and manufactures
-// ghosts):
-//     Labute ASA, Crippen logP, Crippen MR, Gasteiger charge   bit-identical, 0 bin flips
-//     E-state index                                            max |delta| 1.6e-14, 0 bin flips
-// The four stable vectors cannot flip a bin at all.  For the E-state index the guarantee is the
-// margin: cpp/vsa verify reports how close the nearest non-exact atom in the corpus gets to an
-// edge, and the wobble is orders of magnitude below it.  Note that the MOLECULE-level LabuteASA
-// sum DOES move in the last ULP under renumbering -- that is summation order over atoms and does
-// not touch any bin assignment, because the binning reads the per-atom vector, not the sum.
-//
-// WHAT IS ACTUALLY NEW HERE IS LABUTE ASA.  See labute_contribs() for the derivation; everything
-// else in this header reuses machinery that is already verified:
-//   Crippen (logP, MR) per atom     src/hume_core/crippen_typer.h   (exact on 2,866,100 atoms)
-//   Gasteiger charge                 arrives at the boundary, atom_d column 1
-//   E-state index                    estate_indices() below -- see the note there on why this is
-//                                    a second copy rather than a call into hume_blocks.h
-//
-// PROVENANCE AND DRIFT.  All the numbers live in cpp/vsa_tables.h, generated from a pinned RDKit
-// by cpp/gen_vsa_tables.py.  self_check() recomputes the sha256 of the table's own numbers and
-// compares it against the literal the generator recorded, so a hand-edited bin edge is an
-// exception at load rather than a wrong number in column 41.  The hash is over the SPEC (the
-// IEEE-754 bit patterns) and not over the file, because a file hash fires on a comment edit and
-// stays quiet on a plausible-looking edit to a value.
-//
-// This header does NO chemistry perception of its own.  Aromaticity, ring membership, degree,
-// hydrogen counts and Gasteiger charges are all inherited from the boundary exactly as RDKit
-// perceived them; the one graph question it answers for itself is "is this atom in a
-// three-membered ring", which TPSA needs and the boundary's boolean `ring` column cannot answer.
+// Van der Waals surface-area bins and E-state surface-area descriptors.
 #ifndef HUME_VSA_BINS_H
 #define HUME_VSA_BINS_H
 
@@ -79,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "../../cpp/vsa_tables.h"
+#include "vsa_tables.h"
 #include "crippen_typer.h"
 
 // M_PI IS NOT STANDARD C++. glibc and libc++ define it in <cmath> as an extension; MSVC does

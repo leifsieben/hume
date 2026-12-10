@@ -1,36 +1,7 @@
-"""The named column sets. GENERATED -- do not edit by hand.
+"""Frozen descriptor column sets and their compatibility aliases.
 
-Four sets ship, and from 1.0.0 the short names that point at them do not move again:
-
-    full         1,269   every descriptor the build emits
-    default        622   the safest cut: it BEATS the full set on held-out data
-    small          408   free against the full set, and the cheapest to compute
-    minimal        256   a stated trade -- about 2.5% on classification
-
-Each short name resolves to a VERSIONED spec, and versioned specs are frozen forever:
-
-    default -> default-v2      small -> small-v1      minimal -> minimal-v3
-
-⚠ replaced by a plain warning: the two deprecated names from before 1.0.0 still resolve and
-always will. `minimal-v2` is the same 622 columns as `default-v2`; `default-v1` is the same 408
-as `small-v1`. Anything that pinned them keeps working and keeps getting the same columns.
-
-WHY THE SHORT NAMES MOVED SO OFTEN BEFORE 1.0.0, recorded so the churn is not repeated: `minimal`
-meant 550 columns in 0.4.0, 612 in 0.5.0, 622 in 0.6.0-0.9.2 and 256 in 0.10.0; `default` meant
-408 for the single release 0.10.0 and means 622 here. Each move had a reason and none of them was
-worth the confusion. The lesson is in the design above: a short name is a pointer that can be
-repointed, a versioned name is a contract that cannot. Pin the versioned name, or read one of the
-column lists under results/.
-
-HOW THESE WERE CHOSEN. docs/selection/HUME_N_PREREGISTRATION.md, whose rule was committed before
-any result existed, and which is also the record of the rule rejecting a 200-column set that the
-selection panel had passed. Held out on 33 tasks that took no part in the selection, measured
-against the full 1,269:
-
-    default  622   -1.17%   95% CI [-1.71,-0.30]   p=0.001   better than the full set
-    small    408   +0.30%   95% CI [-1.13,+0.80]   p=0.711   free
-    minimal  256   +1.47%   95% CI [-1.16,+1.90]             +2.49% on classification
-"""
+The default, small and minimal sets contain 622, 408 and 256 descriptors respectively.
+Keep versioned sets unchanged to preserve saved model schemas."""
 MINIMAL_V2_COLUMNS = (
     'AXp-0d',
     'AXp-0dv',

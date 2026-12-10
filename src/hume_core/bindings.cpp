@@ -1,22 +1,5 @@
-// pybind11 surface for the verified blocks. Arrays in, one 2-D array out.
-//
-// This file is the ONLY thing between `hume.featurize_blocks` and the arithmetic that was
-// verified ALL EXACT on 98,905 molecules. It contains no descriptor code of its own: it fills
-// the same `Mol` struct that cpp/hume.cpp's text loader fills, and calls the same blocks_row().
-// If a value ever disagrees with cpp/values_hume.txt, the disagreement is here or in
-// src/hume/_extract.py, and nowhere else -- which is the property milestone 1 was chosen for.
-//
-// BATCHED, ONE CALL PER N MOLECULES. Crossing the boundary was measured at 0.106 us, so per
-// molecule would be affordable; per-molecule *Python attribute access on RDKit objects* is not,
-// and batching is what amortises the extraction, not the call.
-//
-// THE ONE PIECE OF CHEMISTRY THAT HAPPENS HERE is Crippen atom typing, and it is here rather
-// than in hume_blocks.h on purpose: hume_blocks.h is the file cpp/hume.cpp shares, and the text
-// path feeds it Crippen contributions RDKit already computed. This path does not call RDKit for
-// them at all -- rdMolDescriptors._CalcCrippenContribs cost 92 us/mol COLD, the largest single
-// item in the pipeline, and this answers the same question in 1.4. So `atom_d` arrives
-// with two columns instead of four and the logP/MR pair is filled in below, from the same
-// integers the rest of the row already needs. See src/hume_core/crippen_typer.h.
+// pybind11 boundary for batched molecular descriptor calculations.
+// The GIL is released only while operating on owned or borrowed native buffers.
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
@@ -41,8 +24,8 @@
 // The two compiled query programs frag_matcher.h evaluates. They are separate headers, and the
 // matcher binds one of them per Matcher rather than reading either at namespace scope -- see
 // the top of frag_matcher.h for why one evaluator and not two.
-#include "../../cpp/frag_program.h"
-#include "../../cpp/qed_alert_program.h"
+#include "frag_program.h"
+#include "qed_alert_program.h"
 #include "hume_blocks.h"
 #include "infocontent.h"
 #include "molpickle.h"
@@ -84,56 +67,13 @@ static_assert(N_ATOM_INT == (int)molpickle::N_ATOM_INT,
 static_assert(N_BOND_INT == (int)molpickle::N_BOND_INT,
               "bindings.cpp and molpickle.h disagree on the bond_i stride");
 
-// Column offsets inside a row of atom_i / bond_i, so the two loops below and the Crippen fill
-// cannot drift apart on what column 4 means.
-// A_NRING is the RING COUNT, A_RING the boolean. Both are carried because SMARTS asks both
-// questions independently: `[R]` is membership, `[R1]`/`[R2]` are counts, and the count cannot
-// be recovered from the boolean. It comes across the boundary from the single ring perception
-// RDKit has already done rather than being recomputed C++-side -- ring perception is
-// numbering-dependent for 24 molecules in the 100k corpus, so a second perception is a second
-// chance to disagree.
-// A_TVAL is RDKit's GetTotalValence(), SMARTS `v`. It is carried rather than derived for the
-// reason the rest of this list is: round(sum of incident bond orders) + nH disagrees with RDKit
-// on 11,238 of 575,571 corpus atoms, because aromatic bonds and hydrogens go through RDKit's own
-// rounding rule. See src/hume_core/frag_matcher.h.
-// A_CHIRPOSS is `hasProp("_ChiralityPossible")` and A_CTAG is `(int)getChiralTag()`. They are the
-// LEGACY stereo perception -- the one `NumAtomStereoCenters` and
-// `NumUnspecifiedAtomStereoCenters` read -- and NOT the one `SPS` reads; the two atom sets differ
-// on 262 of 4,000 corpus molecules. `SPS`'s inputs arrive as separate arrays because they are not
-// in the pickle; see all_from_pickles.
-// A_ISO is RDKit's GetIsotope(), SMARTS isotope. It exists for QED's structural alerts 112-115
-// -- `[15N]`, `[13C]`, `[18O]`, `[34S]` -- and for nothing else in the 865. It is carried and
-// not derived from `mass`: getMass() says an atom IS labelled, not which isotope it carries.
 enum { A_Z = 0, A_DEG = 1, A_NH = 2, A_FCHG = 3, A_HYB = 4, A_AROM = 5, A_RING = 6, A_CIP = 7,
        A_NRING = 8, A_TVAL = 9, A_CHIRPOSS = 10, A_CTAG = 11, A_ISO = 12 };
-// B_BTYPE is RDKit's Bond::BondType INTEGER (SINGLE 1, DOUBLE 2, TRIPLE 3, AROMATIC 12,
-// DATIVE 17, ...), which B_CODE deliberately does not carry: the SMARTS code answers "is the
-// order one SMARTS can name" and "is the aromatic flag set" and collapses everything else to
-// zero. That collapse is exact for every query in cpp/frag_program.h and WRONG for the Morgan
-// fingerprint, which hashes the enum value -- cpp/hard.smi has 114 DATIVE bonds. See
-// src/hume/_extract.py; the pickle path pays nothing for it.
 enum { B_U = 0, B_V = 1, B_CONJ = 2, B_RING = 3, B_CODE = 4, B_BTYPE = 5 };
 
-// The two block columns `Phi` is a function of. calcPhi computes kappa1 and kappa2 from the
-// SAME P1 / P2 / alpha that calcKappa1 and calcKappa2 do, so it is exactly the product of the
-// two columns blocks_row() has already written -- recomputing it would mean paying
-// findAllPathsOfLengthN(mol, 2) a second time for a number already in the row. The 182 block
-// names live in src/hume/_columns.py, not here, so these two indices are EXPORTED and asserted
-// against that list at import; a reordered block tail is an AssertionError naming the column.
 static constexpr int B_KAPPA1 = HUME_NBLOCK_COLS - 12;
 static constexpr int B_KAPPA2 = HUME_NBLOCK_COLS - 11;
 
-// --------------------------------------------------------------------------------------------
-// Crippen: the same five quantities cpp/export_crippen.py writes, read out of the arrays
-// _extract.py already sends.
-//
-//   SMARTS X == getTotalDegree() == degree + GetTotalNumHs(False)      -> tx
-//   SMARTS H == GetTotalNumHs(False) + neighbouring H ATOMS            -> sh
-//
-// The H-neighbour term is the second loop: it needs the adjacency, so it cannot be folded into
-// the first. On a heavy-atom graph from SMILES it adds nothing, but [2H]C([2H])([2H])O is the
-// molecule where H and X part company and the typer was verified on it.
-// --------------------------------------------------------------------------------------------
 static void crippen_fill(criptyper::Mol &c, std::vector<int32_t> &cur, const int *AI,
                          const int *BI, int n, int nb, int a0, int b0, double *logp, double *mr) {
   c.alloc(n, 2 * nb);
@@ -217,18 +157,6 @@ static void fill_hume_mol(Mol &m, criptyper::Mol &c, std::vector<int32_t> &cur, 
     }
 }
 
-//! A molecule with no atoms is not a molecule this library can describe, and every path into
-//! the descriptor code assumed at least one atom.
-//!
-//! `Chem.MolFromSmiles("")` DOES NOT RETURN None -- it returns a valid Mol with zero atoms -- so
-//! an empty string in a SMILES column sailed past every parse check and reached code that
-//! indexes atom 0 unconditionally. The result was a SIGSEGV: not an exception, not a NaN row,
-//! the whole process gone. Reported against 0.8.0 and still present in 0.9.0, because the
-//! fragment-matcher fix it shipped with was a different bug entirely.
-//!
-//! Throwing rather than returning zeros is deliberate. An empty SMILES in a dataset is a data
-//! defect the caller wants told about; a row of plausible zeros is one a model would train on.
-//! The row isolation turns this into a NaN row and a named index under on_error="nan".
 static inline void need_atoms(int n) {
   if (n <= 0)
     throw std::runtime_error(
@@ -287,18 +215,6 @@ static py::array_t<double> blocks(ArrI atom_off, ArrI bond_off, ArrI chg_ok, Arr
   return out;
 }
 
-// --------------------------------------------------------------------------------------------
-// THE PICKLE PATH. Same arithmetic, same run_blocks(), different way of getting the numbers in.
-//
-// `extract()` builds the arrays above by asking an RDKit molecule ~300 questions from Python.
-// This asks it ONE: `m.ToBinary(...)`. The blob is parsed by src/hume_core/molpickle.h, which
-// fills byte-for-byte the same arrays -- verified as such on both corpora by
-// cpp/verify_molpickle.py, which is the only reason this path is allowed to exist.
-//
-// The existing path is NOT going anywhere: it reads the molecule through RDKit's supported
-// Python API and is therefore the oracle, the fallback for molecules this reader refuses
-// (queries, substance groups), and the thing that still works the day RDKit moves its format.
-// --------------------------------------------------------------------------------------------
 
 //! The flat arrays for a batch, owned by std::vector so the fast path allocates no numpy.
 struct Flat {
@@ -452,34 +368,6 @@ static void pickle_check(py::buffer probe) {
   molpickle::check_pickle_header((const std::uint8_t *)info.ptr, (std::size_t)info.size * info.itemsize);
 }
 
-// ============================================================================================
-// EVERY FAMILY THAT HAS C++, IN ONE PASS
-//
-// Six verified headers now exist and each was being reached only by its own standalone harness
-// in cpp/. This is the single entry point that runs all of them over one parse of one pickle,
-// so a caller pays the boundary once rather than six times and the families cannot disagree
-// about which molecule they were given.
-//
-// WHY ONE PASS IS NOT MERELY TIDIER. Two of the families need something another has already
-// computed, and recomputing it would be both slower and a second chance to differ:
-//
-//   * the 21 `S*` EState columns are the typer's hits weighted by the per-atom E-state INDEX,
-//     which hume_blocks.h's blocks_row() has just written into BlockWork::ES. cpp/verify_estate.py
-//     names that function as the index source, so taking W.ES is taking the verified one.
-//   * RingCount wants the ring SET, and gets it as a boundary array from src/hume/_rings.py --
-//     NOT from the pickle, even though molpickle.h can parse the pickle's ring section and the
-//     `Sink::ring_at` hooks for doing so are still there. The blob carries RDKit's RAW
-//     `GetSymmSSSR`, which is not a function of the graph: 32 molecules in 100,000 get a
-//     different ring set depending on the order they are presented in, and `rings_for()`
-//     repairs exactly those. Reading rings from the blob here would leave the two boundaries
-//     sourcing them from genuinely different places, agreeing by argument rather than by
-//     construction -- and a divergence there is 49 quietly wrong columns, not a loud failure.
-//
-//   * the 76 `rdkit_core` fragment columns need SMARTS `v`, RDKit's GetTotalValence(), which is
-//     the TENTH `atom_i` column and was added for them. It is carried across the boundary rather
-//     than reconstructed from bond orders plus nH, because that reconstruction disagrees with
-//     RDKit on 11,238 of 575,571 corpus atoms; see src/hume_core/frag_matcher.h.
-// ============================================================================================
 
 // The per-atom EState index that the S* columns weight by. Nothing to compute here: blocks_row()
 // fills BlockWork::ES on every molecule, unconditionally, as the comment above its call in
@@ -487,26 +375,6 @@ static void pickle_check(py::buffer probe) {
 static constexpr int N_ESTATE_TYPES = estate_tbl::N_ROWS;   // 79 patterns -> 79 N + 79 S columns
 
 
-// ---------------------------------------------------------------------------------------------
-// WHICH SLOTS OF THE FIVE NEW HEADERS ARE ACTUALLY EMITTED.
-// Each header computes its full N_COLS; the cost triage of METHODS section 5 dropped 43 of
-// those columns, so the emitted set is a subset. The headers are NOT edited to remove them --
-// the code stays verified in the tree and a reversal is a wiring change -- and a dropped slot is
-// simply never copied out. spectral additionally leaves its dropped slots NaN by construction,
-// which is a belt-and-braces guard, not the mechanism.
-// ---------------------------------------------------------------------------------------------
-
-// THE 18 INFORMATION-CONTENT COLUMNS THAT ARE EXACT ALGEBRAIC FUNCTIONS OF COLUMNS WE EMIT.
-// Wiring counts_ext made `nAtom` -- mordred's H-added atom count, the n these indices are
-// normalised by -- available for the first time, and with it these identities became provable
-// rather than merely suspected. Verified bit-identical on 2,800 corpus molecules, all six k:
-//     TIC_k == nAtom * IC_k        CIC_k == log2(nAtom) - IC_k        SIC_k == IC_k / log2(nAtom)
-// This is a stronger reason than the 0.997 reconstruction bar used elsewhere in METHODS 5: these
-// carry no information at all beyond IC0..IC5 and nAtom, which are all still emitted. IC0..IC5
-// are themselves genuinely diverse (pairwise |r| down to 0.177), which is precisely what the
-// size factor in TIC destroys -- TIC0..TIC5 are 0.979-0.999 correlated with each other.
-// They cost nothing to compute (one multiply off an IC row that is built anyway), so this buys
-// 18 fewer dimensions, not microseconds.
 static constexpr int KEEP_IC[25] = {0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42};
 // constit emits every column but `qed`. QED's expensive half -- 116 structural alerts, 69.3
 // us/mol -- is OPT_QED and off by default, so the column shipped 100% NaN on every molecule: a
@@ -533,15 +401,6 @@ enum {
   OFF_PATH   = OFF_RING + ringcount::N_COLS,
   OFF_TOPO   = OFF_PATH + pathcount::N_COLS,
   OFF_IC     = OFF_TOPO + topocharge::N_COLS,
-  // infoic emits 45 and this wires 43: the 42 IC/TIC/SIC/BIC/CIC/MIC/ZMIC columns plus `AvgIpc`,
-  // which is one of the 865. `Ipc` and `Log2Ipc` are computed beside it and not emitted; they are
-  // not census members and they are the only unbounded columns in the family. See the note at
-  // the `infoic::compute` call below and item 5 of the WIRING section in infocontent.h.
-  //
-  // THE 2.8% NUMBERING-DEPENDENCE THIS COMMENT USED TO CITE WAS RDKIT'S, NOT OURS. Our
-  // coefficients are exact integers, so there is no cancellation for an ordering to change: seven
-  // distinct renumberings of all 100,000 molecules of cpp/hard.smi give byte-identical Ipc,
-  // AvgIpc and Log2Ipc (cpp/ic_in0..7.txt -> cpp/ic_out0..7.txt).
   N_IC_WIRED = 25,   // 43 computed, 18 dropped as exact identities; see KEEP_IC
   OFF_AC     = OFF_IC + N_IC_WIRED,
   // 74 SMARTS pattern counts plus the two rdkit_core columns that are not substructure counts
@@ -558,16 +417,6 @@ enum {
   // and friends. Unrelated to topomisc's `Constitutional` above despite the names; zero column
   // overlap, and docs/notes/PORT_STATUS.md records the collision.
   OFF_CONSTIT = OFF_TOPOMISC + topomisc::N_COLS,
-  // ---- ALIASES, NOT COMPUTATION ----
-  // One column: mordred's `SLogP`, whose implementation is literally
-  // `return Crippen.MolLogP(self.mol)`, i.e. vsa_bins.h's C_MOLLOGP under a second name. It is
-  // copied rather than recomputed.
-  //
-  // THE OTHER FIVE COLUMNS constit.h's wiring note lists here ARE ALREADY EMITTED under exactly
-  // their mordred names and were already counted in the coverage before this change:
-  // `TopoPSA`, `TPSA`, `PEOE_VSA11`, `SMR_VSA1` and `EState_VSA1` all come out of
-  // vsabin::col_name() verbatim (checked at module load, below). Emitting them again would put
-  // duplicate names in hume.ALL_COLUMNS, which is worse than the naming gap it would close.
   OFF_ALIAS  = OFF_CONSTIT + KEEP_CONSTIT_N,
   N_ALIAS_COLS = 1,
   // The last of rdkit_core that is not a substructure count: 13 ring predicates, HeavyAtomMolWt,
@@ -581,40 +430,11 @@ enum {
   OFF_SPECTRAL   = OFF_ETA + N_ETA_COLS,
   OFF_MISC       = OFF_SPECTRAL + N_SPECTRAL_COLS,
   N_ROW_COLS     = OFF_MISC + N_MISC_COLS,   // every column COMPUTED by the wired families
-  // `qed` IS APPENDED AFTER EVERYTHING, AND THAT IS WHY IT COSTS NO INDEX.
-  //
-  // It has a slot in constit.h (constit::C_QED) that `keep_constit()` skips, so it has never
-  // been part of the 1,539-column row and has no name in it. Giving it one in place would shift
-  // every column index above it -- a schema change for one column. Appending it instead moves
-  // nothing: it is row slot N_ROW_COLS and emitted column N_EMIT_COLS, both LAST.
-  //
-  // IT IS NOT IN ANY OF THE THREE NAMED COLUMN SETS, `full` INCLUDED. It costs 69.3 us/mol --
-  // the most expensive column in the suite, 116 structural-alert subgraph searches -- and it is
-  // a drug-likeness SCORE, a weighted geometric mean of eight properties this matrix already
-  // carries as columns in their own right. A caller who wants it names it; nobody pays for it
-  // by default, and `full` means "every descriptor", not "every possible expense".
   OFF_QED        = N_ROW_COLS,
   N_ROW_COLS_ALL = N_ROW_COLS + 1,           // the scratch row, `qed` included
   N_ALL_COLS     = N_EMIT_COLS + 1,          // every column EMITTABLE (see emit_filter.h + qed)
 };
 
-// B_CODE -> the bond-order number `fragmatch` compares against, which is RDKit's Bond::BondType
-// INTEGER: SINGLE 1, DOUBLE 2, TRIPLE 3, AROMATIC 12. Note 3 and 12, not the 4 and 8 of the
-// boundary's bitmask -- SMARTS `:` is a bond TYPE query and RDKit numbers AROMATIC twelfth.
-//
-// THE TYPE DECISION IS NOT MADE HERE. esttyper::btypeFromBcode() makes it, unchanged and reused:
-// it is the piece that knows an order bit wins over the aromatic FLAG (cpp/hard.smi has four
-// TRIPLE bonds carrying that flag, which `:` must not match) and it is verified equal to the bond
-// type on all 3,090,892 of its bonds. What is left here is a four-entry renumbering of its
-// one-hot answer, which is a table, not a second perception.
-//
-// ANYTHING ELSE MAPS TO 0, and that is exact rather than approximate on this pattern set: the
-// only bond-order values the compiled query program ever compares against are 1, 2, 3 and 12
-// (counted over all 1,474 nodes of cpp/frag_program.h -- 76x`1`, 54x`2`, 4x`3`, 6x`12`, one of
-// them negated). A dative bond is 17 to RDKit and 0 here, and no query can tell those apart,
-// negation included. The one case btypeFromBcode cannot recover is an AROMATIC-TYPED bond whose
-// getIsAromatic() flag is false; it occurs 0 times in cpp/hard.smi and would need a fifth bcode
-// bit, exactly as estate_typer.h records.
 static inline int frag_border(int bcode) {
   switch (esttyper::btypeFromBcode((uint8_t)bcode)) {
     case esttyper::BT_SINGLE:   return fragmatch::BO_SINGLE;
@@ -625,26 +445,6 @@ static inline int frag_border(int bcode) {
   }
 }
 
-// --------------------------------------------------------------------------------------------
-// WHERE constit's INPUTS COME FROM, resolved BY NAME rather than by a hard-coded index.
-//
-// constit.h computes none of MolLogP, MolMR, TPSA, the H-bond and rotatable-bond counts or the
-// ring counts: they belong to vsa_bins.h, frag_matcher.h and ringcount.h, each already verified
-// bit-exact against RDKit on this corpus, and recomputing any of them here would be both slower
-// and a second chance to differ. What the wiring has to get right is WHICH COLUMN each one is,
-// and an integer literal for that is exactly the silent-transposition failure cpp/verify_wiring.py
-// exists to catch. So the three name lookups are done once, at module load, and a rename upstream
-// is an ImportError naming the missing column instead of a wrong `Vabc`.
-//
-// vsa_bins.h's three are compile-time enumerators (`vsabin::C_MOLLOGP` and friends) and need no
-// lookup; the module-load check below asserts their NAMES too, for the same reason.
-//! A row cell as an int, with NaN mapped to -1 rather than left to the architecture.
-//!
-//! `(int)` of a NaN double is undefined behaviour and the two architectures disagree: arm64
-//! clamps to 0, x86-64 gives INT_MIN. Since the output row can legitimately hold NaN, a bare
-//! cast is a value that reads as 0 on a developer's laptop and INT_MIN in CI -- which is exactly
-//! how the counts_ext read shipped green from macOS and failed on gcc, MSVC and the sdist build.
-//! -1 is the sentinel every consumer here already rejects by name.
 static inline int row_int(double v) { return std::isnan(v) ? -1 : (int)v; }
 
 struct InputCols {
@@ -755,22 +555,6 @@ struct AllWork {
         qmt(qed_prog::PROGRAM), fcount(frag_prog::N_NAMED) {}
 };
 
-// A family selector, so a caller can time one family or compute a subset. Not an optimisation
-// hook: `all_from_pickles` defaults to everything and the whole point of the entry point is one
-// pass. It exists because bench_e2e.py cannot otherwise say WHICH family the C++ time is in,
-// and "the compute is 623 us" is not an actionable number.
-//
-// F_BLOCKS is not optional. The 182 blocks are what fill BlockWork::ES, and the EState `S*`
-// columns weight by it -- asking for EState without BLOCKS would silently weight by a stale
-// molecule's index, so the flag is forced on rather than left as a trap.
-//
-// F_CONSTIT AND F_ALIAS ARE NOT INDEPENDENT AND family_mask() FORCES THEIR DEPENDENCIES ON.
-// constit.h consumes seven values other families own (see InputCols above) plus the H-added
-// Gasteiger charges, so asking for `constit` alone would feed it a row of zeros -- a wrong
-// descriptor with no symptom, which is the failure mode this whole file is written against.
-// The consequence for measurement is stated where it matters: a `["constit"]` arm in
-// bench_e2e.py's per-family loop times vsa + ringcount + frag + constit, so bench_e2e.py
-// subtracts the dependency arm rather than the blocks-only arm for these two.
 enum : unsigned {
   F_BLOCKS = 1u, F_VSA = 2u, F_ESTATE = 4u, F_RING = 8u, F_PATH = 16u, F_TOPO = 32u, F_IC = 64u,
   F_AC = 128u, F_FRAG = 256u, F_CHI = 512u, F_TOPOMISC = 1024u, F_CONSTIT = 2048u,
@@ -780,64 +564,10 @@ enum : unsigned {
   F_ALL = 524287u,
 };
 
-// ---- OPTIONAL COLUMNS: members of the 864 the caller can decline to pay for -----------------
-//
-// SEPARATE FROM THE FAMILY MASK ON PURPOSE, and the two must not be confused. `fams` selects
-// whole families, its off-columns are ZERO, and it is documented above as a measurement hook
-// that is unsafe in production. This is the opposite in every one of those respects: it is a
-// PER-COLUMN switch, its off-value is NaN, and it is meant to be used.
-//
-// NaN rather than zero because NaN is already this file's word for "nobody computed this" --
-// `SPS` is NaN when the potential-stereo arrays are absent, for the stated reason that "nobody
-// ran the perception" and "the perception found nothing" are different facts. A zero would be a
-// finite, plausible, wrong descriptor, which is the failure mode this whole file is written
-// against.
-//
-// THE SCHEMA DOES NOT CHANGE. N_ALL_COLS, every family offset and every column name are the same
-// whichever way these are set; only the two cells move. A column set that shifts with a keyword
-// argument is how two callers end up disagreeing about what column 1244 means, and the four
-// duplicated names in ALL_COLUMNS are already evidence of how expensive that class of confusion
-// is to unpick after the fact.
-//
-// WHY THESE TWO. They are the most expensive columns in the suite and each costs more than most
-// entire families. Measured on 10,000 molecules of cpp/hard.smi (mean 28.7 heavy atoms), by
-// running the two arms alternated within each repetition:
-//
-//     qed      69.3 us/mol   116 structural-alert SMARTS, one subgraph-isomorphism pass each
-//     AvgIpc   64.6 us/mol   exact-integer Le Verrier-Faddeev-Frame characteristic polynomial
-//                            (infocontent's `compute` 105.5 against `computeIC` 41.0)
-//
-// against 629.9 us/mol for all 864. Declining both is a 21% cut of the compute for two columns.
-//
-// NEITHER NEEDED NEW CODE, which is why this is a small change rather than a risky one.
-// `constit::qedScore()` already returns NaN when `Inputs::qedAlerts < 0`, and
-// `infoic::computeIC()` is already `infoic::compute()` with the Ipc block skipped, with the 42
-// IC columns BIT-IDENTICAL either way. The switches name those two existing paths; they do not
-// introduce a third.
 enum : unsigned { OPT_QED = 1u, OPT_AVGIPC = 2u };
 
-// The default set, and `qed` is deliberately NOT in it. It is the single most expensive column
-// in the suite and it is a drug-likeness SCORE -- a weighted geometric mean of eight properties
-// this matrix already carries as columns in their own right (MolWt, MolLogP, TPSA, NumHDonors,
-// NumRotatableBonds, aromatic ring count) -- so for an encoding it is a nonlinear function of
-// features the model already has, at 11% of the compute. Owner's decision, 2026-08-28.
-// `AvgIpc` stays on: it is not derivable from anything else here. See docs/notes/PORT_STATUS.md.
 inline constexpr unsigned OPT_DEFAULT = OPT_AVGIPC;
 
-//! Families that need the hydrogen-added blob parsed. Autocorrelation descriptors that graph
-//! directly; constit reads only its Gasteiger charges off it (RNCG/RPCG); spectral needs their
-//! SUM, which is mordred's heavy-graph `c` getter, for BCUTc-1h and BCUTc-1l. Keeping them in one
-//! predicate is what stops `["constit"]` from silently getting a null charge array -- and what
-//! stops it from paying for Autocorrelation's 540 columns to get one.
-//!
-//!  F_SPECTRAL WAS MISSING HERE AND IT WAS A SILENT WRONG VALUE, not a missing one. With the
-//! charge arrays null, `a.c` falls back to AC_C_MISSING and BCUTc-1h/-1l come out as finite,
-//! plausible, wrong numbers -- 650 differing cells over 400 molecules of cpp/hard.smi. It never
-//! reached production because `families` had exactly one caller, cpp/bench_e2e.py, where the
-//! consequence was an understated spectral timing. It would have reached production the moment
-//! the mask was derived from a column selection, which is what molhume.featurize now does, so
-//! tests/test_families.py checks EVERY family against the ungated run rather than trusting this
-//! list to be right.
 static constexpr unsigned F_NEEDS_H = F_AC | F_CONSTIT | F_SPECTRAL;
 
 static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, const int *BS,
@@ -954,19 +684,6 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     W.im.bcode[b] = (uint8_t)r[B_CODE];
     W.im.bord[b] = bd[b];
   }
-  // compute() vs computeIC() IS NOW THE `AvgIpc` SWITCH, and it is the same decision this
-  // comment has always described -- only the thing that decides it has moved from an edit to an
-  // argument. `compute()` runs the Ipc block: an exact-integer Le Verrier-Faddeev-Frame
-  // recurrence, O(n^3) in the HEAVY-atom count, 64.6 us/mol, feeding the one emitted column
-  // below. `computeIC()` is the same function with that block skipped.
-  //
-  // THE 42 IC COLUMNS ARE BIT-IDENTICAL EITHER WAY -- nothing above the Ipc block reads anything
-  // the Ipc block writes -- so the copy below is unconditional and this switch cannot reach any
-  // column but `AvgIpc`. That is the property that makes it safe to expose.
-  //
-  // The trap it replaces is still the trap: calling `compute()` while `AvgIpc` goes unread runs
-  // the recurrence for nobody, which cost this family 68% of its CPU once already. Routing both
-  // sides through `opts` is what makes that state unrepresentable rather than merely documented.
   const bool want_ipc = (opts & OPT_AVGIPC) != 0;
   if (want_ipc) infoic::compute(W.im, W.irow);
   else          infoic::computeIC(W.im, W.irow);
@@ -974,34 +691,9 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     const int slot = KEEP_IC[c];
     out[OFF_IC + c] = (slot < infoic::N_IC) ? W.irow.v[slot] : std::nan("");
   }
-  // `Ipc` and `Log2Ipc` are computed and deliberately NOT emitted -- they are not members of the
-  // 865, and unlike everything else here they are unbounded (`Ipc` reaches 1.65e88 and saturates
-  // at DBL_MAX by design; `Log2Ipc` is -inf where `Ipc` is 0). Adding them is one line each and
-  // costs no compute, but putting an unbounded column in front of a model is the owner's call.
-  // AvgIpc is the last KEEP_IC entry (slot == infoic::N_IC), filled here rather than above
-  // because it is gated on `want_ipc`.
   out[OFF_IC + N_IC_WIRED - 1] = want_ipc ? W.irow.v[infoic::C_AVGIPC] : std::nan("");
   }
 
-  // ---- Autocorrelation: 540 columns, on the HYDROGEN-ADDED graph ----
-  // Every field here comes from the second blob, parsed by the same molpickle.h reader into the
-  // same boundary layout -- `nh` is `GetTotalNumHs()` AFTER AddHs (normally 0, but `dv` adds it
-  // to the explicit-H neighbour count and mordred reads it, so it is carried rather than
-  // assumed), and `HAC` is mordred's `c` getter with its conditional already applied.
-  // THE H-ADDED GRAPH IS SYNTHESISED HERE, NOT PICKLED. It used to arrive as a SECOND pickle:
-  // Chem.AddHs, a second ComputeGasteigerCharges, and a second ToBinary, together 53.8 us/mol --
-  // 34% of the whole python boundary -- for one family. All three are derivable from the heavy
-  // molecule:
-  //
-  //   * AddHs appends hydrogens AFTER the heavy atoms, in heavy-atom order, nH each, and leaves
-  //     every atom's GetTotalNumHs() at 0. Verified over 3,677 molecules including cpp/hard.smi:
-  //     0 mismatches in z, formal charge, nH or the bond list.
-  //   * a heavy atom's `c` on the AddHs molecule is its OWN _GasteigerCharge (its
-  //     _GasteigerHCharge is 0 once the hydrogens are explicit), and each hydrogen's is the
-  //     parent's _GasteigerHCharge split evenly over its hydrogen count. Worst difference against
-  //     a real AddHs + ComputeGasteigerCharges over the same 3,677 molecules: 1.67e-16.
-  //
-  // molpickle.h splits the two halves out as `ac_own` / `ac_h` for exactly this.
   const int hn = n + [&]{ int t = 0; for (int i = 0; i < n; i++) t += ai[(std::ptrdiff_t)i * N_ATOM_INT + A_NH]; return t; }();
   const int hnb = nb + (hn - n);
   if (fams & F_NEEDS_H) {
@@ -1094,17 +786,6 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     out[OFF_FRAG + frag_prog::N_NAMED + 1] = (double)fragmatch::heavyAtomCount(W.fm);
   }
 
-  // ---- mordred Chi: 40 columns, and mordred's Chi is not RDKit's ----
-  // NO NEW BOUNDARY COLUMN. Both of the next two families read Z / nH / formal charge out of
-  // `atom_i` (columns 0, 2, 3) and the endpoint pair out of `bond_i` (columns 0, 1), in RDKit's
-  // own bond index order -- which the pickle reader preserves and which chi.h's enumeration order
-  // is load-bearing on (see note 2 in chi.h: the sum is order-sensitive, so a permuted bond list
-  // moves the last bits of every column).
-  //
-  // THE GRAPH IS THE HYDROGEN-SUPPRESSED ONE, which is what `extract_pickles` serialises and what
-  // ringcount / pathcount / topocharge already receive. topomisc derives the H-added atom count
-  // its `Constitutional` columns need from the `nH` column itself, so handing either of these the
-  // AddHs graph -- the one Autocorrelation gets -- would be wrong twice over.
   if (fams & F_CHI) {
     chisub::build_from_rows(W.xm, n, nb, ai, N_ATOM_INT, bi, N_BOND_INT);
     chisub::compute(W.xm, out + OFF_CHI, W.xs);
@@ -1135,12 +816,6 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     constit::Inputs in;
     in.molLogP = out[OFF_VSA + vsabin::C_MOLLOGP];
     in.molMR = out[OFF_VSA + vsabin::C_MOLMR];
-    // READ FROM fcount, NOT FROM `out`. `out` may now hold NaN for an uncountable pattern, and
-    // (int)NaN is undefined behaviour. fcount carries -1 for exactly those, so the three
-    // dependent inputs are substituted with 0 to keep constit and counts_ext well defined, and
-    // the columns that actually depend on them are NaN'd after the fact -- see `frag_dep_nan`
-    // below. Substituting rather than propagating is deliberate: constit's guards reject
-    // negatives outright and would cost the whole row.
     const int hbd_raw = W.fcount[IC.hbd], hba_raw = W.fcount[IC.hba], nrot_raw = W.fcount[IC.nrot];
     in.nHBDon = hbd_raw < 0 ? 0 : hbd_raw;
     in.nHBAcc = hba_raw < 0 ? 0 : hba_raw;
@@ -1148,16 +823,6 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     in.naRing = out[OFF_RING + IC.naRing];
     in.nARing = out[OFF_RING + IC.nARing];
 
-    // RNCG / RPCG read the H-ADDED molecule's Gasteiger charges, which is the array
-    // Autocorrelation's boundary already materialises -- mordred's `c` getter, conditional and
-    // all, straight out of molpickle.h's `ac_charge`. No second H-graph is built for this.
-    //
-    // THE NULL CASE IS NOT AN OPTIMISATION, IT IS THE VERIFIED CONTRACT. cpp/verify_constit.py
-    // passes no charge array at all when `ComputeGasteigerCharges` failed or produced a
-    // non-finite value, and constit.h then returns NaN for both columns rather than a number
-    // derived from garbage. That is the configuration the 100,000-molecule result was measured
-    // in, so the wiring reproduces the same screen: the pickle reader's own `chg_ok` covers the
-    // missing-property case, and the finite sweep covers the rest.
     const double *hc = W.hc_syn.empty() ? nullptr : W.hc_syn.data();
     bool hc_ok = h_chg_ok != 0 && hc != nullptr && hn > 0;
     if (hc_ok)
@@ -1166,41 +831,8 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     in.hchg = hc_ok ? hc : nullptr;
     in.nhchg = hc_ok ? hn : 0;
 
-    // `qed`'S EIGHTH PROPERTY, AND THE ONE IT WAS WAITING ON. QED.py's ALERTS term is
-    //     sum(1 for alert in StructuralAlerts if mol.HasSubstructMatch(alert))
-    // -- a count of PATTERNS, not of embeddings -- so this is `hasMatch` over the 116 compiled
-    // alerts and not `matchCount`. The other seven properties were already computed and verified
-    // in constit.h; this line is the whole of what was missing.
-    //
-    // IT RUNS ON THE SAME `W.fm` THE 76 FRAGMENT COLUMNS DID, which is the point of giving
-    // `Matcher` a bound program: one subgraph-isomorphism implementation, two compiled programs,
-    // both generated and validated by cpp/gen_frag_program.py against RDKit's own parse tree.
-    // The alert set needed four things the fragment set never exercised -- isotope (`[15N]`),
-    // `~`, `@` and component-level `.` -- and they are leaves of the same evaluator.
-    //
-    // F_CONSTIT IMPLIES F_FRAG (see `parse_families`), so `W.fm` is filled and finished above on
-    // every path that reaches here. It is the same graph, read twice, never rebuilt.
-    //
-    // AND IT IS OPTIONAL, off by default -- see OPT_QED. The 116 alerts are 69.3 us/mol, the
-    // most expensive column in the suite. `-1` is not a sentinel invented here: `qedScore()`
-    // has always returned NaN for a negative alert count, because "the alerts were not counted"
-    // and "no alert matched" are different facts and a zero would silently claim the second.
-    // So the off path is the SAME path the column took before the alerts were wired at all, and
-    // it is the reason this switch needed no new code in constit.h.
     in.qedAlerts = (opts & OPT_QED) ? fragmatch::countMatching(W.fm, W.qmt) : -1;
 
-    // `SPS` IS NO LONGER ONE OF THEM. Its two inputs are RDKit's POTENTIAL stereo perception,
-    // which the ASSIGNED-only `cip` and `bond_s` columns cannot answer and which the pickle does
-    // not carry, so they arrive as their own arrays from src/hume/_extract.py's
-    // `_potential_stereo`. A null pair is NOT defaulted to zero: constit.h returns NaN, because
-    // "nobody ran the perception" and "the perception found nothing" are different facts and a
-    // zeroed stereo term is a finite, plausible, wrong SPS.
-    //
-    // THIS IS NOT THE PERCEPTION THE TWO STEREO COUNTS BELOW READ. `NumAtomStereoCenters` and
-    // `NumUnspecifiedAtomStereoCenters` count the LEGACY `_ChiralityPossible` flag out of
-    // `atom_i`; the two atom sets disagree on 262 of 4,000 corpus molecules. Two perceptions,
-    // two boundary fields, and neither substitutes for the other.
-    // SPS is computed in C++ below; these stay null and constit's C_SPS is overwritten.
     in.stereoAtom = nullptr;
     in.stereoBond = nullptr;
 
@@ -1254,16 +886,6 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
                      out + OFF_RDKCORE, W.ds);
   }
 
-  // ---- SPS, from the C++ potential-stereo perception rather than from python ----
-  // sps.h ports RDKit's NEW perception (FindStereo.cpp's runCleanup, new_canon's
-  // rankFragmentAtoms, hanoiSort, and the legacy CIP ranking) and reproduces
-  // Chem.SpacialScore.SPS bit-identically on all 20,000 corpus molecules. It needs no boundary
-  // field that all_row does not already hold, so `_potential_stereo` -- and the stereo_a /
-  // stereo_b arrays it produced -- become dead python. That is the point of wiring it: the
-  // C++ perception is 16.9 us/mol against 68.4 for the python route it replaces.
-  //
-  // constit.h's C_SPS keeps the column's SLOT so no layout moves; it is simply written here
-  // instead of there, and Inputs::stereoAtom / stereoBond are now always null.
   if (fams & F_CONSTIT) {
     W.sm.alloc(n, nb);
     for (int i = 0; i < n; i++) {
@@ -1278,12 +900,6 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
       W.sm.bu[b] = r[B_U];  W.sm.bv[b] = r[B_V];  W.sm.btype[b] = r[B_BTYPE];
       W.sm.barom[b] = (r[B_CODE] & 8) ? 1 : 0;
       W.sm.bconj[b] = r[B_CONJ];
-      // THE TWO ENCODINGS ARE NOT THE SAME AND THE DIFFERENCE IS SILENT. The boundary's
-      // `bond_s` is src/hume/_extract.py's _EZ: E/TRANS -> +1, Z/CIS -> -1, none -> 0. sps.h
-      // wants RDKit's raw Bond::BondStereo ordinal (NONE=0, ANY=1, Z=2, E=3, CIS=4, TRANS=5),
-      // so passing bond_s straight through reads +1 as STEREOANY and -1 as nothing at all.
-      // Caught by one molecule in 4,000 -- SPS differed by 1.256 -- which is exactly how a
-      // wrong-encoding bug presents: almost always right, because most bonds are 0.
       const int ez = BS[b0 + b];
       W.sm.bstereo[b] = ez > 0 ? sps::BS_E : ez < 0 ? sps::BS_Z
                                                             : sps::BS_NONE;
@@ -1355,23 +971,9 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     for (int c = 0; c < N_MISC_COLS; c++) out[OFF_MISC + c] = W.buf_misc[KEEP_MISC[c]];
   }
 
-  // ---- ring / atom counts: 31 columns. MUST BE LAST of the constit-dependent blocks ----
-  // It reads constit's nBondsD / nBondsKD out of the row that constit::compute has just
-  // written, and RDKit's NumRotatableBonds out of the fragment block. F_COUNTS therefore
-  // IMPLIES F_CONSTIT and F_FRAG -- see the mask fixup in family_mask(), which is where that
-  // is enforced rather than documented, so asking for `counts` alone cannot silently read
-  // whatever was in the row.
   if (fams & F_COUNTS) {
     const InputCols &ICc = input_cols();
     counts_ext::Inputs cin;
-    // FROM fcount, NOT FROM `out`, FOR THE SAME REASON AS constit's THREE READS ABOVE -- and
-    // this one was missed on the first pass, which cost a CI matrix to find.
-    //
-    // (int)NaN IS UNDEFINED BEHAVIOUR AND THE TWO ARCHITECTURES DISAGREE ABOUT IT. On arm64 it
-    // clamps to 0, which is >= 0, so counts_ext's guard stayed quiet and the macOS build passed
-    // every test. On x86-64 it is INT_MIN, the guard fired, and the molecule lost its whole row
-    // to the exact failure this change exists to prevent -- reported by gcc and MSVC, invisible
-    // to clang on this machine.
     const int cn_rot = W.fcount[ICc.nrot];
     cin.nRot = cn_rot < 0 ? 0 : cn_rot;
     // NEVER (int) A ROW VALUE DIRECTLY. These two are constit's own counts and are finite
@@ -1384,19 +986,6 @@ static void all_row(AllWork &W, const int *AI, const double *AD, const int *BI, 
     counts_ext::compute(W.km, W.rm, cin, out + OFF_COUNTS, W.rs);
   }
 
-  // ---- the columns that depend on an uncountable fragment pattern ------------------------
-  //
-  // EXHAUSTIVE, AND SHORT. Only three of the fragment counts are read back by another family,
-  // and between them they reach four columns:
-  //
-  //     NumHDonors        -> qed, Lipinski
-  //     NumHAcceptors     -> Lipinski
-  //     NumRotatableBonds -> qed, RotRatio, counts_ext's RotatableBond
-  //
-  // So a molecule whose `fr_unbrch_alkane` cannot be counted loses ONE column, and the worst
-  // case anywhere is five. constit.h and counts_ext.h are untouched: they were handed 0 above
-  // and their outputs are overwritten here, which keeps the substitution from leaking into a
-  // column that does not depend on it.
   if (tolerate_frag && (fams & F_FRAG)) {
     const double NaN = std::nan("");
     // raw constit index -> compacted, the inverse of keep_constit()
@@ -1483,34 +1072,11 @@ static py::array_t<double> all_from_pickles(py::sequence pickles, ArrI ring_moff
   // old signature keep working, and an EMPTY sequence is the expected value.
   (void)h_pickles;
   const unsigned fams = family_mask(families);
-  // ONE MOLECULE MUST NOT BE ABLE TO KILL A BATCH, AND UNTIL 0.9.0 IT COULD.
-  //
-  // all_row() throws on more than a hundred contract violations, several of them per-molecule
-  // and reachable from real input -- constit's Kekule reconstruction, infocontent's path
-  // explosion, sps, misc_ext. The row loop caught per WORKER, so one bad molecule discarded
-  // every molecule in that thread's shard and then rethrew, taking the whole call with it. A
-  // caller who asked for on_error="nan" was promised a NaN row and got a dead batch instead;
-  // reported from a 35M-molecule run where a single molecule killed the job.
-  //
-  // With `errors_out` a list, every row is isolated: a molecule that throws gets a NaN row, the
-  // index and the message are appended, and every other molecule in the batch is unaffected.
-  // With None the old behaviour stands, which is what the verification scripts want -- there, a
-  // contract violation is the finding and it should stop the run.
   const bool isolate = !errors_out.is_none();
   if (isolate && !py::isinstance<py::list>(errors_out))
     throw std::invalid_argument(
         "hume._core.all_from_pickles: `errors_out` must be a list (it is appended to as "
         "(index, message) tuples) or None to let the first failure raise.");
-  // WITHIN-FAMILY GATING, FOR THE ONE FAMILY WHERE IT PAYS. `select` is a length-N_EMIT_COLS
-  // boolean over the EMITTED columns, or None for all of them. Only spectral reads it: it is the
-  // most expensive of the nineteen families (201 us/mol of 929) and it is almost entirely
-  // independent O(n^3) eigensolves, so a caller who wants BCUT and not the Barysz spectra can
-  // decline five of them. Every other family is either cheap or a single fused pass whose
-  // columns fall out of shared work.
-  //
-  // A SLOT NOT COMPUTED IS NaN, NOT ZERO -- unlike the family mask. That is spectral::compute's
-  // own initialisation and it is why this is safe to derive from a column selection while
-  // `families` is not.
   bool spec_want_buf[spectral::N_COLS];
   const bool *spec_want = nullptr;
   if (!select.is_none()) {
@@ -1551,12 +1117,6 @@ static py::array_t<double> all_from_pickles(py::sequence pickles, ArrI ring_moff
   need(stereo_a.ndim() == 1 && stereo_b.ndim() == 1, "stereo_a / stereo_b must be 1-D");
   const bool have_stereo = stereo_a.shape(0) != 0 || stereo_b.shape(0) != 0;
 
-  //! Declared OUTSIDE the GIL-released block below, because that is where `f` and the row-error
-  //! vector live and die -- appending to a Python list needs the GIL back.
-  //! (index, kind, message). `kind` is "row" -- the molecule has no values at all -- or
-  //! "columns", where the row is exact apart from a few named columns. Reporting them in one
-  //! list keeps the caller from having to ask twice; distinguishing them keeps a degraded row
-  //! from being described as a lost one.
   std::vector<std::tuple<std::ptrdiff_t, std::string, std::string>> reported;
   auto out = py::array_t<double>({(std::ptrdiff_t)nm, (std::ptrdiff_t)N_ALL_COLS});
   double *O = out.mutable_data();
@@ -1586,17 +1146,6 @@ static py::array_t<double> all_from_pickles(py::sequence pickles, ArrI ring_moff
           " atoms / " + std::to_string(f.bond_off[nm]) + " bonds)");
     const int *SA = have_stereo ? stereo_a.data() : nullptr;
     const int *SB = have_stereo ? stereo_b.data() : nullptr;
-    // THE ROW LOOP IS EMBARRASSINGLY PARALLEL AND WAS RUNNING ON ONE CORE.
-    // Every iteration reads shared const arrays and writes its own disjoint N_ALL_COLS slice of
-    // the output; the only mutable state is AllWork, so one per thread is the whole change. The
-    // scratch that lives at namespace scope in hume_blocks.h is already `static thread_local`,
-    // which is what makes this safe rather than merely plausible -- somebody anticipated this.
-    //
-    // The GIL is already released around this block, so python threads are not involved.
-    // `threads` <= 0 means "one per hardware thread"; 1 restores the serial loop exactly.
-    // AN EXCEPTION MUST NOT ESCAPE A std::thread: that is std::terminate, i.e. the process
-    // aborts with the message lost. all_row() throws std::runtime_error on several contract
-    // violations, so every worker catches, stores, and the first one is rethrown after join.
     std::vector<std::exception_ptr> errs;
     std::vector<std::pair<std::ptrdiff_t, std::string>> row_errs, row_degraded;
     std::mutex errmu;

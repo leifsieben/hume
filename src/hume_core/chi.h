@@ -1,104 +1,4 @@
-// mordred's Chi family: the 40 columns that survive data/dedupe.json.
-//
-//     path          21   AXp-1d..7d, AXp-0dv..7dv, Xp-2d/4d/5d/6d, Xp-5dv/6dv
-//     cluster        7   Xc-3d..6d, Xc-3dv..5dv
-//     path-cluster   5   Xpc-4d/5d, Xpc-4dv/5dv/6dv
-//     chain          7   Xch-4d..7d, Xch-5dv..7dv
-//
-// MORDRED'S Chi IS NOT RDKIT'S Chi AND THE TWO SHARE NO CODE. RDKit's `chi0n..chi4v` (already in
-// src/hume_core/hume_blocks.h) are Kier-Hall connectivity indices over PATHS. mordred enumerates
-// connected SUBGRAPHS of a fixed number of BONDS -- branched ones included -- and sorts each into
-// one of four shapes. Nothing in hume_blocks.h computes the cluster, path-cluster or chain
-// variants, and nothing here supersedes hume_blocks.h.
-//
-// SPECIFICATION IS mordred/Chi.py at 1.2.0. `ChiCache.calculate()` is:
-//
-//     for bonds in Chem.FindAllSubgraphsOfLengthN(self.mol, order):   # list of BOND indices
-//         dfs.reset(bonds); typ = dfs(); nodes = dfs.nodes
-//         <append `nodes` to one of four lists, by `typ`>
-//
-// and `Chi.calculate()` is then, for the list its own type selects,
-//
-//     x = 0.0
-//     for nodes in node_sets:
-//         c = 1
-//         for node in nodes: c *= P[node]
-//         if c <= 0: FAIL          -> the whole column is NaN, not just this term
-//         x += c ** -0.5
-//     if averaged: x /= len(node_sets)      -> ZeroDivisionError, i.e. NaN, when there are none
-//
-// ------------------------------------------------------------------------------------------
-// FIVE THINGS THAT ARE NOT IN THE DOCUMENTATION AND EACH OF WHICH BREAKS EXACTNESS ALONE
-// ------------------------------------------------------------------------------------------
-//
-// 1. `Chem.FindAllSubgraphsOfLengthN(mol, N)` TAKES useHs=False BY DEFAULT and mordred never
-//    passes it -- the identical trap that made the first PathCount port wrong (see pathcount.h).
-//    Bonds incident on a hydrogen ATOM are invisible to the enumeration. `Chem.RemoveHs` keeps
-//    isotopic hydrogen, so on cpp/hard.smi the graph genuinely still contains some.
-//
-//    But the ORDER-0 case does NOT go through the enumeration: mordred builds it as
-//    `[{a.GetIdx()} for a in self.mol.GetAtoms()]`, over EVERY atom, hydrogens included. A `[2H]`
-//    has `dv == 0` (get_valence_electrons returns 0 for N==1), so `c <= 0` fires and **AXp-0dv is
-//    NaN for every molecule carrying an explicit hydrogen** while every other Chi column ignores
-//    it. Two different atom sets in one family; both are reproduced below.
-//
-// 2. THE SUM IS ORDER-SENSITIVE AND SO IS THE PRODUCT, so this port reproduces RDKit's
-//    enumeration order bond-for-bond rather than just its set of subgraphs. `x += c ** -0.5` adds
-//    irrational terms, so a permuted enumeration moves the last bits; and for the `dv` property
-//    `c *= P[node]` multiplies non-dyadic rationals (chlorine's dv is (7-h)/9), so even the
-//    PRODUCT depends on the node order. `enumerate()` below is a transliteration of RDKit's
-//    `findAllSubgraphsOfLengthN` + `Subgraphs::recurseWalk` + `Subgraphs::getNbrsList`
-//    (Code/GraphMol/Subgraphs/Subgraphs.cpp). The ORDERING RULES were pinned down first by
-//    reimplementing them in Python and diffing against `Chem.FindAllSubgraphsOfLengthN` AS A LIST
-//    OF LISTS -- order included, not as a set -- over 300 corpus molecules x orders {1,3,5,7}:
-//    1,200 comparisons, 0 mismatches. The evidence for the C++ itself is that all 40 columns come
-//    out bit-exact on 100,000 molecules, which a wrong enumeration order would not survive. Two
-//    facts make the order reproducible from the boundary alone:
-//
-//      * `nbrs` is a `std::map<int, INT_VECT>`, so the start bonds are visited in ASCENDING BOND
-//        INDEX. `bond_i`'s row order is RDKit's bond index order.
-//      * an atom's out-edge list is in ascending bond index (boost `vecS`, bonds appended in
-//        index order); verified on every atom of 300 corpus molecules. So `nbrs[b]` for
-//        b = (p,q) is [heavy bonds of min(p,q) except b, ascending] ++ [same for max(p,q)].
-//
-//    `dfs.nodes` is `list(defaultdict.keys())`, i.e. first-appearance order over the subgraph's
-//    bonds taken as (GetBeginAtomIdx, GetEndAtomIdx) pairs -- NOT sorted, so the boundary's
-//    begin/end orientation is load-bearing too.
-//
-// 3. `c ** -0.5` IS NOT `1.0 / sqrt(c)`. numpy's float64 power is libm `pow`, and
-//    `pow(c, -0.5)` differs from `1/sqrt(c)` in the last bit on 51,507 of the first 199,999
-//    integers -- 26%. Every term below uses std::pow for that reason and for no other.
-//
-// 4. THE SHAPE TEST IS ORDER-INDEPENDENT EVEN THOUGH MORDRED'S CODE IS NOT. mordred classifies by
-//    running a recursive DFS over `self.neighbors[u]`, which is a Python SET -- an iteration order
-//    that is an implementation detail. It does not matter, and here is the proof, which is why
-//    this port uses a closed form instead of transliterating the DFS:
-//      * `degrees` ends up as the set of subgraph degrees over all nodes; every node is visited
-//        because a subgraph from this enumeration is connected. Order-independent.
-//      * `is_chain` is set exactly when the DFS meets an edge whose endpoint is already visited
-//        and which is not already a tree edge -- i.e. exactly when the subgraph has a cycle. For
-//        a CONNECTED subgraph with `order` edges that is just `order >= |nodes|`.
-//    So: chain if order >= |nodes|; else path if degrees subset {1,2}; else path-cluster if 2 is
-//    a degree; else cluster. Same four buckets, no set iteration.
-//
-// 5. THE FAILURE IS PER COLUMN, NOT PER TERM. `self.fail()` aborts the descriptor, so one
-//    subgraph with a non-positive product makes that (shape, order, property) column NaN while
-//    its siblings at the same order keep real values.
-//
-// ------------------------------------------------------------------------------------------
-// HOUSE RULE 1
-// ------------------------------------------------------------------------------------------
-// These 40 columns are NOT invariant under renumbering, and the reason is arithmetic rather than
-// structural: the MULTISET of terms is a graph invariant, but the ORDER in which mordred adds
-// them is not, so the last bits move. That is the TopologicalCharge situation, not the
-// InformationContent situation -- there is no second answer being chosen between, only a
-// summation order. This port matches mordred bit-for-bit ON A GIVEN NUMBERING because it
-// reproduces that order; the size of the wobble mordred shows against ITSELF under atom+bond
-// shuffling is reported by `cpp/verify_chiwalk.py perm`. No divergence from mordred is taken.
-//
-// WHAT THE CALLER MUST SUPPLY: `Chem.RemoveHs(mol)`, as `atom_i` (Z, degree, nH, formal charge)
-// and `bond_i` (u = GetBeginAtomIdx, v = GetEndAtomIdx) in RDKit's bond index order. Use
-// build_from_rows().
+// Mordred Chi descriptors: path, cluster and chain connectivity indices.
 #ifndef HUME_CHI_H
 #define HUME_CHI_H
 
@@ -108,7 +8,7 @@
 #include <limits>
 #include <vector>
 
-#include "../../cpp/chiwalk_tables.h"
+#include "chiwalk_tables.h"
 
 // THE NAMESPACE IS `chisub`, NOT `chi`, AND IT HAS TO BE: hume_blocks.h already defines a
 // file-scope `static void chi(...)` -- RDKit's Kier-Hall chi0n..chi4v -- and a namespace of that

@@ -1,26 +1,12 @@
-"""HUME -- the bridge to the verified C++ blocks.
+"""Molecular descriptors and Morgan fingerprints computed from RDKit molecules.
 
-MILESTONE 1 ONLY. This exposes `featurize_blocks`, which returns the 182 columns that have a C++
-implementation *and* an oracle: they are ALL EXACT against RDKit and against HUME's own Python
-modules on 98,905 molecules, and cpp/values_hume.txt is the file that says so. The other 683
-columns of the full descriptor set have no C++ at all yet, and the public `featurize()` of docs/API.md
-is deliberately not here -- a bridge that carries 182 verified columns is worth more than one
-that carries 865 unverified ones.
-
-    >>> import molhume
-    >>> X, cols = hume.featurize_blocks(["CCO", "c1ccccc1"])
-    >>> X.shape
-    (2, 182)
-
-There is no text file anywhere in this path. RDKit molecules become flat numpy arrays
-(`_extract.py`), the arrays cross the boundary once per batch, and the C++ writes float64
-straight into the output array.
-"""
+Use featurize() to obtain a feature matrix and feature_names() for its column names."""
 from __future__ import annotations
 
 from typing import Iterable, Sequence
 
 import warnings
+import operator
 
 import numpy as np
 
@@ -41,16 +27,6 @@ assert _core.N_COLS == N_COLS, (
     f"extension emits {_core.N_COLS} columns, _columns.py names {N_COLS}"
 )
 
-# EVERY COLUMN THAT HAS C++ TODAY, in the order the extension emits it. The first 182 are named
-# by _columns.py (generated from the same modules cpp/verify_hume.py checks); the rest are named
-# by the C++ that decides their order, so the package cannot disagree with the extension about
-# which number is which. FAMILY_OFFSETS says where each family starts.
-# ONE FILTER, APPLIED ONCE, OVER BOTH HALVES. The C++ computes N_ROW_COLS columns and emits the
-# subset `_core.EMIT_KEEP` names; the block half of that row is COLUMNS and the tail half is
-# all_column_names_tail_full(). Building ALL_COLUMNS by indexing the concatenation with the same
-# table is what keeps the names and the values in step -- filtering each half separately would be
-# two chances to disagree, and the assertion below would only catch a length mismatch, not a
-# misalignment.
 _ALL_ROW_NAMES: tuple[str, ...] = COLUMNS + tuple(_core.all_column_names_tail_full())
 #: Emittable columns that are not part of the deduplicated row and are APPENDED after it. Today
 #: that is `qed` alone. They are last on purpose: appending costs no existing column its index,
@@ -60,98 +36,14 @@ APPENDED_COLUMNS: tuple[str, ...] = tuple(_core.APPENDED_COLUMNS)
 ALL_COLUMNS: tuple[str, ...] = (tuple(_ALL_ROW_NAMES[i] for i in _core.EMIT_KEEP)
                                 + APPENDED_COLUMNS)
 
-#: COLUMNS YOU HAVE TO ASK FOR BY NAME. They are in ALL_COLUMNS and in none of the three sets,
-#: `full` included, because each costs more than most entire families and none is a descriptor
-#: the matrix is incomplete without.
-#:
-#:     `qed`   69.3 us/mol, the most expensive column in the suite: 116 structural-alert
-#:             subgraph searches. It is also a drug-likeness SCORE -- a weighted geometric mean
-#:             of eight properties this matrix already carries as columns in their own right --
-#:             so for an encoding it is a nonlinear function of features the model already has.
-#:
-#: `full` means every descriptor, not every possible expense::
-#:
-#:     molhume.featurize(smiles, columns=molhume.column_set("full", extra=["qed"]))
 OPTIONAL_COLUMNS: tuple[str, ...] = APPENDED_COLUMNS
 
-# NAMED BUT NOT YET COMPUTED. A column here appears in ALL_COLUMNS and in the output array and
-# is NaN on every molecule, because it is blocked on a boundary field that does not exist yet.
-#
-# IT IS EMPTY. Every column the package names now produces a value.
-#
-# `qed` WAS THE LAST ONE OUT AND IS NOT HERE ANY MORE. Its eighth property is ALERTS, the count
-# of QED's 116 structural-alert SMARTS that match; the other seven were already exact in
-# src/hume_core/constit.h. The alerts are compiled by cpp/gen_frag_program.py into
-# cpp/qed_alert_program.h and matched by the SAME evaluator as the 74 `rdkit_core` fragment
-# patterns -- src/hume_core/frag_matcher.h takes its program tables as a bound reference rather
-# than reading one namespace's at global scope, so there is one subgraph-isomorphism
-# implementation in this repo and not two. The alert set needed four query primitives the
-# fragment set never exercised: isotope, `~`, `@` and component-level `.`. The isotope is the
-# thirteenth `atom_i` column, and it is the third field molpickle.h was already decoding and
-# throwing away.
-#
-# `SPS` CAME OUT JUST BEFORE IT. It needed RDKit's NEW stereo perception --
-# FindPotentialStereo plus FindPotentialStereoBonds -- which is not in the pickle and is not
-# derivable from the assigned-only `cip` / `bond_s` columns. It now crosses the boundary as two
-# arrays that `_extract._potential_stereo` computes per molecule, at a measured 52 us/mol.
-#
-# ONE ADDITION DID NOT BUY THREE, and the note that used to stand here said it would.
-# `NumAtomStereoCenters` / `NumUnspecifiedAtomStereoCenters` do NOT use FindPotentialStereo:
-# Code/GraphMol/Descriptors/Lipinski.cpp counts atoms carrying `_ChiralityPossible`, which is the
-# LEGACY `MolOps::assignStereochemistry(cleanIt, force, flagPossible)` perception. The two answer
-# differently on 262 of 4,000 corpus molecules, so `SPS` and the two counts needed two different
-# perceptions. Both are now wired, from two different boundary fields: the legacy pair out of the
-# blob (`atom_i` columns 10 and 11, which molpickle.h had been skipping) and the new one out of
-# the two arrays above.
-#
-# THE CONSTANT STAYS, EMPTY, AND IS NOT DELETED. "N of 864 have a name" and "N produce a value"
-# are different claims, this project has already overstated its position twice by conflating
-# them, and `covered = set(ALL_COLUMNS) - set(PENDING_COLUMNS)` is the expression every reporting
-# path uses. Deleting the constant now would make the next column that lands NaN silently
-# countable as covered.
-#
-# `AvgIpc` IS emitted now -- the Ipc bug is closed (it was RDKit's numbering-dependence, not
-# ours; see the determinism evidence at the top of src/hume_core/infocontent.h) -- so it is a
-# member of ALL_COLUMNS and NOT of PENDING_COLUMNS. `Ipc` and `Log2Ipc` are computed alongside it
-# and deliberately not emitted: neither is one of the 865, and both are unbounded where every
-# other column here is not. Three different states, deliberately kept distinct.
 PENDING_COLUMNS: tuple[str, ...] = ()
 
 
-# FOUR NAMES APPEAR TWICE IN ALL_COLUMNS, AND A NAIVE name->index MAP SILENTLY PICKS THE SECOND.
-#
-#   MaxEStateIndex  MinEStateIndex  MaxAbsEStateIndex  MinAbsEStateIndex
-#
-# They are emitted once by the 182-column block (from hume_blocks.h) and again by the VSA family
-# (from vsa_bins.h). The two are INDEPENDENT computations of the same descriptor and differ in
-# the last bit, so `{n: i for i, n in enumerate(ALL_COLUMNS)}` resolves to the second copy and a
-# whole-matrix A/B against a stored dump reports thousands of molecules as moved. That cost an
-# agent an hour of chasing a difference that was an indexing artifact, not a change.
-#
-# Deliberately NOT silently deduplicated here: dropping either copy shifts every column index
-# above it, which is a schema change and belongs to the project owner rather than to an import
-# hook. Until then this constant exists so the trap is discoverable, and DUPLICATE_COLUMNS is
-# checked by the test suite rather than assumed empty.
-#
-# Note bindings.cpp already avoids exactly this for five other columns via an alias block that
-# asserts a single emission -- the four below are the case that predates it.
 DUPLICATE_COLUMNS: tuple[str, ...] = tuple(
     sorted({n for n in ALL_COLUMNS if ALL_COLUMNS.count(n) > 1}))
 N_ALL_COLS: int = _core.N_ALL_COLS
-# FAMILY OFFSETS, REMAPPED ONTO WHAT IS ACTUALLY EMITTED.
-#
-# `_core.ALL_OFFSETS` indexes the N_ROW_COLS (1,539) row the C++ computes, NOT the 1,269 columns
-# `featurize` returns. Exporting it raw was a silent-wrong-answer bug: a user slicing
-# `ALL_COLUMNS[FAMILY_OFFSETS["ringcount"]]` got `ATS2Z`, a column from a different family, with
-# nothing to indicate anything was wrong. It was reported by a user, not by a test.
-#
-# The dedup removes columns but preserves ORDER, so every family is still a contiguous run in the
-# emitted layout -- only the boundaries move. Remapping is therefore exact: for each raw offset,
-# count how many kept columns lie before it.
-#
-# A family that the dedup emptied entirely maps to a zero-length span, which is the honest answer
-# and is why the values are (start, stop) pairs rather than bare starts: a bare start cannot
-# express "this family contributes nothing", and the caller would slice into the next family.
 def _emitted_family_spans():
     keep = list(_core.EMIT_KEEP)
     raw = dict(_core.ALL_OFFSETS)
@@ -205,24 +97,19 @@ assert len(ALL_COLUMNS) == N_ALL_COLS, (
 )
 
 
+def _validate_batch_size(value):
+    value = operator.index(value)
+    if value <= 0:
+        raise ValueError("batch_size must be a positive integer")
+    return value
+
+
 def featurize_blocks_from_mols(mols: Sequence, batch_size: int = 4096, reader: str = "pickle"):
-    """The 182 verified columns for already-parsed RDKit molecules.
+    """Compute the 178 block descriptors for RDKit molecules.
 
-    Returns ``(X, COLUMNS)`` with ``X`` float64 of shape ``(len(mols), 182)``.
-
-    `batch_size` bounds peak memory in the flat arrays, nothing else; the boundary crossing
-    itself costs ~0.1 us, so the number is not performance-critical above a few hundred.
-
-    `reader` picks how the molecule gets into C++, and the two agree BIT-FOR-BIT on all 182
-    columns over both corpora -- that is the whole claim, see cpp/verify_molpickle.py:
-
-      "pickle"  ``m.ToBinary()`` once per molecule, parsed by src/hume_core/molpickle.h. No
-                per-atom Python call anywhere. The default, and roughly twice as fast.
-      "api"     ``_extract.extract()``, which reads the molecule through RDKit's supported
-                Python API. The reference implementation, and the one to use for molecules the
-                pickle reader refuses -- query atoms, substance groups, anything unsanitised --
-                or after an RDKit upgrade moves the pickle format.
-    """
+    Returns (X, names). reader="pickle" uses the direct reader; reader="api" uses
+    RDKit accessors. Both readers use the same C++ descriptor calculations."""
+    batch_size = _validate_batch_size(batch_size)
     mols = list(mols)
     if not mols:
         return np.zeros((0, N_COLS), dtype=np.float64), COLUMNS
@@ -233,7 +120,6 @@ def featurize_blocks_from_mols(mols: Sequence, batch_size: int = 4096, reader: s
         chunk = mols[lo:lo + batch_size]
         # Per CHUNK, then shifted into batch coordinates: the extension indexes the chunk it was
         # handed and the caller counts from the start of the batch.
-        _chunk_errors = [] if errors_out is not None else None
         if reader == "pickle":
             # `stereo=False`: the 182 blocks read neither potential-stereo array, and running the
             # perception for them would add 52 us/mol -- a third of this path's whole boundary --
@@ -246,12 +132,9 @@ def featurize_blocks_from_mols(mols: Sequence, batch_size: int = 4096, reader: s
 
 
 def featurize_blocks(smiles: Iterable[str], batch_size: int = 4096, reader: str = "pickle"):
-    """The 182 verified columns for SMILES.
+    """Compute the 178 block descriptors from SMILES; return (X, names).
 
-    Unparseable SMILES raise rather than being dropped: every consumer of this matrix indexes by
-    row, so a silently skipped molecule turns that index into a lie. Callers that want to tolerate
-    bad input should parse themselves and use `featurize_blocks_from_mols`.
-    """
+    Unparseable molecules raise ValueError."""
     from rdkit import Chem
 
     mols = []
@@ -271,52 +154,17 @@ def featurize_all_from_mols(mols: Sequence, batch_size: int = 4096, fp_radius: i
                             threads: int = 0, fingerprint: bool = True,
                             fp_size: int = 2048, optional=None, families=None, select=None,
                             errors_out=None):
-    """-> ``(fp, X, ALL_COLUMNS)``: the ECFP and every natively computed descriptor column.
+    """Return (fingerprints, descriptors, names) for RDKit molecules.
 
-    ``fp`` is ``(len(mols), fp_size)`` uint8 Morgan/ECFP with chirality; ``X`` is
-    ``(len(mols), N_ALL_COLS)`` float64.
-
-    ``optional`` NAMES THE EXPENSIVE COLUMNS TO COMPUTE, and it is the only knob here that
-    changes what is in ``X`` rather than how it is produced. Two of the 864 cost more than most
-    whole families -- ``qed`` 69.3 us/mol and ``AvgIpc`` 64.6, against 629.9 for all of them --
-    so each can be declined:
-
-        optional=None                default: `AvgIpc` on, `qed` off
-        optional=()                  neither
-        optional=("qed", "AvgIpc")   the full suite, and what the exactness claims are measured on
-
-    ``errors_out``, when a list, ISOLATES EVERY MOLECULE. One that fails to parse or throws out
-    of the descriptor code gets a row of NaN, ``(index, message)`` is appended, and the rest of
-    the batch is unaffected. ``None`` keeps the raising behaviour, which is what the verification
-    scripts want. `featurize` always passes a list -- see the note on `on_error` there.
-
-    ``families`` NAMES THE FAMILIES TO COMPUTE, `None` meaning all of them. Unlike `optional`,
-    the columns of a family left out are ZERO, not NaN -- so this is only safe when the caller
-    discards them, which is why `featurize` derives it from `columns` rather than exposing it.
-    Dependencies are forced on by the extension (`family_mask()` in bindings.cpp): asking for
-    `constit` also computes vsa, ringcount and frag, because constit reads their output out of
-    the row and would otherwise reduce over zeros.
-
-    A declined optional column is NaN in its usual position. THE SHAPE AND THE COLUMN LIST DO NOT
-    MOVE:
-    `ALL_COLUMNS`, `N_ALL_COLS` and every family offset are the same whichever way this is set,
-    because a column set that shifts with a keyword argument is how two callers end up
-    disagreeing about what a column index means.
-
-    THE BOUNDARY IS THE PICKLE ONE: `m.ToBinary()` once per molecule plus the ring CSR, parsed
-    in C++. `featurize_blocks(reader="api")` still exists as the reference implementation and the
-    two agree bit-for-bit on the 182 they share; there is no `reader` here only because nothing
-    has asked for one yet, not because the arrays could not be filled the other way.
-
-    ALL TEN AUTOCORRELATION WEIGHTS ARE HERE NOW -- 540 columns, on the hydrogen-added molecule
-    `extract_pickles` serialises alongside. The `Z` weight (bare atomic number) used to be the
-    documented gap and closed the last 52 members of the 865 that Autocorrelation owed.
-    `bench/bench_e2e.py` counts how many of the 865 these columns actually cover and prints it next to
-    the timing, so the ratio and the coverage are never read apart -- ALL_COLUMNS is the larger
-    number and always has been.
-    """
+    The descriptor matrix has N_ALL_COLS columns, including opt-in columns.
+    A declined optional column is NaN without changing the schema.
+    Use families and select only when discarding the columns they leave uncomputed.
+    If errors_out is a list, append (index, kind, message) records and isolate failures
+    by molecule; otherwise the first computation failure raises.
+    threads=0 uses the available hardware threads; threads=1 runs serially."""
     from rdkit.Chem import rdFingerprintGenerator as rfg
 
+    batch_size = _validate_batch_size(batch_size)
     mols = list(mols)
     if not mols:
         return (np.zeros((0, fp_size), dtype=np.uint8),
@@ -334,12 +182,6 @@ def featurize_all_from_mols(mols: Sequence, batch_size: int = 4096, fp_radius: i
         # Per CHUNK, then shifted into batch coordinates: the extension indexes the chunk it was
         # handed and the caller counts from the start of the batch.
         _chunk_errors = [] if errors_out is not None else None
-        # `stereo=False` SINCE SPS MOVED TO C++. `_potential_stereo` existed for exactly one
-        # column, and src/hume_core/sps.h now perceives potential stereo itself from boundary
-        # fields the blobs already carry -- bit-identical to Chem.SpacialScore.SPS on 6,600
-        # corpus molecules. Measured at the corpus median: extract_pickles 213.7 -> 156.5 us/mol.
-        # The stereo_a / stereo_b arguments stay in the C++ signature and are passed empty;
-        # nothing reads them any more.
         p = extract_pickles(chunk, stereo=False)
         # `threads=0` is one worker per hardware thread. The row loop is embarrassingly
         # parallel -- disjoint output slices, shared const inputs, and the scratch that lives at
@@ -362,7 +204,9 @@ def featurize_all_from_mols(mols: Sequence, batch_size: int = 4096, fp_radius: i
 def featurize_all(smiles: Iterable[str], batch_size: int = 4096, fp_radius: int = 4,
                   fp_size: int = 2048, optional=None, threads: int = 0,
                   fingerprint: bool = True, families=None, select=None):
-    """`featurize_all_from_mols` from SMILES. Unparseable input raises; see `featurize_blocks`."""
+    """Compute fingerprints and all descriptors from SMILES; return (fp, X, names).
+
+    Unparseable molecules raise ValueError."""
     from rdkit import Chem
 
     mols = []
@@ -670,19 +514,9 @@ def _compute_plan(idx):
 
 def feature_names(*, columns="default", fingerprint: bool = True,
                   fp_size: int = 2048) -> tuple:
-    """The column names `featurize` produces for the same flags, in the same order.
+    """Return column names in the order emitted by featurize().
 
-    `featurize` returns a bare array, because the names do not change from call to call and a
-    tuple whose third element is the same 1,269 strings every time is something a caller
-    unpacks and discards. Ask for them here when you need them -- a DataFrame, a model's
-    feature_names_in_, a plot axis::
-
-        X = molhume.featurize(smiles, standardize="none")
-        df = pandas.DataFrame(X, columns=molhume.feature_names())
-
-    `columns` means exactly what it means in `featurize`, and the default is the same: pass the
-    two functions the same value and the names line up with the array.
-    """
+    Pass the same columns, fingerprint and fp_size arguments to both functions."""
     _, names = _resolve_columns(columns)
     if fingerprint:
         if int(fp_size) <= 0:
@@ -692,26 +526,10 @@ def feature_names(*, columns="default", fingerprint: bool = True,
 
 
 def minimal_columns(spec: str = "minimal-v2") -> tuple:
-    """The HUME_minimal reduced column set -- 622 of the 1,269. Same as `column_set("minimal")`.
+    """Return a frozen reduced column set.
 
-    Since 0.7.0 this is the DEFAULT, so you no longer need to pass it::
-
-        X = molhume.featurize(smiles)                     # these two are the same call
-        X = molhume.featurize(smiles, columns="minimal")
-
-    A SET, not a ranking. Every column was removed for one of three reasons: it is the same
-    physical quantity in different units (three electronegativity scales, mass against atomic
-    number), it is already carried by the ECFP that ships alongside (the 75 fr_* substructure
-    flags, at detection AUROC 1.000), or it is an exact arithmetic identity of columns that
-    remain. Nothing was removed on a variance ranking.
-
-    See docs/selection/HUME_Minimal_definition.md for the evidence behind each decision.
-
-    Up to 0.6.0 this selected what was RETURNED and not what was computed. Since 0.7.0 it
-    selects both: three families -- autocorrelation, ETA and pathcount -- have no column in the
-    set and are not computed at all. What is still computed and thrown away is the part of a
-    family the set only partly keeps, and the measured cost of that is in the 0.7.0 changelog.
-    """
+    The compatibility default, minimal-v2, has 622 descriptors and equals default-v2.
+    Use column_set("minimal") for the current 256-descriptor minimal set."""
     from . import _minimal
     if spec == "minimal-v1":
         raise ValueError(
@@ -756,65 +574,20 @@ def featurize(smiles: Iterable, *, columns="default", standardize=_UNSET, thread
               fingerprint: bool = True, fp_radius: int = 4, fp_size: int = 2048,
               on_error: str = "nan", dtype=np.float64, batch_size: int = 4096,
               **removed) -> np.ndarray:
-    """SMILES -> one ``(n_molecules, n_features)`` array. The entry point.
+    """Return an (n_molecules, n_features) NumPy array for SMILES or RDKit molecules.
 
-    Feed it straight to a model::
+    columns selects default (622), small (408), minimal (256), full_no_new (1,109),
+    full (1,269), a frozen versioned set, or an ordered list of descriptor names.
+    By default, 2,048 Morgan fingerprint bits follow the descriptors; disable them
+    with fingerprint=False. fp_radius is the Morgan radius, not diameter.
 
-        X = molhume.featurize(smiles, standardize="none")
-        xgboost.XGBRegressor().fit(X, y)
+    standardize controls molecule preparation: "none", "canonical", "cleanup",
+    or a callable accepting and returning an RDKit molecule. Omission warns once.
+    on_error="nan" preserves failed rows as NaN; "raise" reports the first error;
+    "skip" removes failed rows. dtype controls the output NumPy dtype.
 
-    By default that is the 622 `minimal` descriptors followed by 2,048 ECFP bits. Pass
-    ``fingerprint=False`` for the descriptors alone, and ``columns="full"`` for all 1,269.
-
-    Column names are not returned, because they are the same on every call for a given set of
-    flags. `molhume.feature_names(...)` gives them for the same flags, in the same order.
-
-    Accepts SMILES strings or rdkit Mol objects; a Mol is used as given, which skips a parse.
-
-    Parameters
-    ----------
-    standardize : {'none', 'canonical', 'cleanup'} or callable, default 'none'
-        What to do to each molecule before featurizing. Descriptors are computed on the graph
-        they are given, so this decides what molecule the numbers describe: a salt, a tautomer
-        and a charge state are different molecules here. Leaving it unset behaves as 'none' and
-        warns once per process, because the choice is the caller's to make; passing 'none'
-        explicitly is that choice, and is silent.
-    threads : int, default 0
-        Workers for the descriptor block; 0 is one per hardware thread. Pass 1 if the caller is
-        already parallel, or 16 processes x 12 threads will spend the run in the scheduler.
-    columns : {'minimal', 'full_no_new', 'full'} or sequence of str, default 'minimal'
-        WHICH DESCRIPTORS TO EMIT -- and, since 0.7.0, which ones to compute.
-
-            'minimal'      622 columns. The default. See `column_set` for what was removed.
-            'full_no_new'  1,109 -- everything RDKit or Mordred already defines, without ours.
-            'full'         all 1,269.
-            [names...]     exactly these, in this order.
-
-        A sequence fixes the output order; the three named sets come out in ALL_COLUMNS order.
-        Fingerprint bits are appended after whatever this selects, so their indices move with the
-        number of descriptors and the descriptor indices never move.
-
-        THIS IS NOT A VIEW ONTO A FULL RUN ANY MORE. A descriptor family none of whose columns
-        are selected is not computed, and `AvgIpc` is computed only when it is asked for. The
-        output is identical either way -- tests/test_families.py checks every family and every
-        set against an ungated run, cell for cell -- but a narrow selection is now cheaper as
-        well as smaller. Measured on 1,200 molecules of cpp/hard.smi at one thread, best of 12
-        alternated repetitions: 918 us/mol ungated, 762 for 'minimal' (17% faster), 288 for a
-        three-column selection (69%). The two full sets gain nothing, which is the honest
-        result -- they ask for every family, so there is nothing to skip.
-    fingerprint : bool, default True
-        Append `fp_size` ECFP bit columns after the descriptors. They go LAST, so descriptor
-        column indices do not shift when the flag changes. Turning it off saves about 30
-        us/molecule that cannot be threaded, and drops the output to descriptors alone.
-    on_error : {'nan', 'raise', 'skip'}, default 'nan'
-        What to do with a SMILES rdkit cannot parse. 'nan' keeps the row and fills it with NaN,
-        so the output aligns with the input. 'skip' drops the row, so it does not.
-    dtype : default numpy.float64
-        Output dtype. float32 halves the memory and is what most gradient-boosting and neural
-        libraries convert to internally anyway; it costs about 7 significant digits, which
-        matters if you are comparing values against a reference and not if you are fitting a
-        model.
-    """
+    threads=0 uses available hardware threads. batch_size must be positive.
+    Use feature_names() with matching column and fingerprint options for labels."""
     from rdkit import Chem
 
     if removed:
@@ -837,13 +610,6 @@ def featurize(smiles: Iterable, *, columns="default", standardize=_UNSET, thread
             raise TypeError(
                 f"item {i} is a {type(s).__name__}; featurize takes SMILES strings or rdkit "
                 "Mol objects.")
-        # A ZERO-ATOM MOL IS BAD INPUT, NOT A MOLECULE. Chem.MolFromSmiles("") returns a valid
-        # empty Mol rather than None, so an empty or whitespace-only SMILES is not caught by the
-        # None check above -- it used to reach the descriptor code and SIGSEGV the process.
-        # bindings.cpp guards that now, but it is caught HERE as well so that empty input is the
-        # same KIND of failure as unparseable input: reported at parse time, ValueError under
-        # on_error="raise". Otherwise a caller catching ValueError for bad SMILES would get an
-        # uncaught RuntimeError from the compute stage for this one case.
         if m is not None and m.GetNumAtoms() == 0:
             m = None
             if on_error == "raise":
@@ -885,12 +651,6 @@ def featurize(smiles: Iterable, *, columns="default", standardize=_UNSET, thread
         families=families, optional=optional, select=select, threads=threads,
         fingerprint=fingerprint, errors_out=compute_errors)
 
-    # TWO KINDS, AND THEY MUST NOT BE DESCRIBED THE SAME WAY. "row" means the molecule has no
-    # values at all; "columns" means the row is exact apart from a few named columns that have no
-    # well-defined answer -- a single fragment pattern past RDKit's 1000-embedding truncation
-    # bound costs its own column and, at worst, the four that read it. Reporting a degraded row
-    # as a lost one would send a caller looking for a failure that did not happen; reporting it
-    # as nothing at all would leave NaNs nobody was told about, which is worse.
     degraded = [(keep_rows[i], msg) for i, kind, msg in compute_errors if kind == "columns"]
     compute_errors = [(i, msg) for i, kind, msg in compute_errors if kind == "row"]
     if degraded:

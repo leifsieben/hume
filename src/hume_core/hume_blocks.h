@@ -1,28 +1,6 @@
-// HUME's descriptor blocks: the computation, with no I/O of any kind.
-//
-// Lifted VERBATIM out of cpp/hume.cpp so that two consumers can share one copy of the
-// arithmetic:
-//
-//   * cpp/hume.cpp        -- the verification harness. Keeps main(), the text loader and the
-//                            verify / bench / lanczosprobe / f32cmp modes. It is the evidence
-//                            that this code is correct (ALL EXACT, 182 descriptors, 98,905
-//                            molecules) and its output must stay byte-identical.
-//   * src/hume_core/bindings.cpp -- the pybind11 extension, which fills the same `Mol` struct
-//                            from numpy arrays instead of from a text file.
-//
-// NOTHING BELOW THIS LINE MAY OPEN A FILE. The header deliberately does not include <fstream>
-// or <cstdio>, so an attempt to reintroduce I/O here fails to compile rather than quietly
-// putting a text round-trip back into the library path.
-//
-// `blocks_row()` at the bottom is the one addition: it assembles the 182 verified columns in
-// the exact order `./hume verify` used to write them inline. Moving that assembly here is what
-// stops the two consumers drifting apart -- the harness now prints what blocks_row() produced
-// rather than repeating the ordering by hand.
-//
-// LINKAGE NOTE: the few non-static globals below (BCUT_SOLVER, LANCZOS_TOL, BCUT_LANCZOS_*,
-// LZ_*) are tuning knobs and diagnostic counters that main() reads. They keep external linkage
-// exactly as they had it, so this header must be included by AT MOST ONE translation unit per
-// link target. Both targets satisfy that today.
+// Core descriptor blocks and their shared graph representation.
+// This header contains externally linked diagnostics and must be included in only one
+// translation unit per target. Numerical settings are documented in docs/numerics.md.
 #pragma once
 
 #include <algorithm>
@@ -53,8 +31,8 @@
 // 4.26e-13 across all 395,620 Burden matrices; lu_small.h is bit-identical to reference LAPACK
 // but NOT to Accelerate's blocked dgesv$NEWLAPACK, and the consequences of that are measured
 // and recorded above resistance() below rather than left as a hope.
-#include "../../cpp/eigen_small.h"
-#include "../../cpp/lu_small.h"
+#include "eigen_small.h"
+#include "lu_small.h"
 
 // LAPACK IS OPTIONAL AND OFF BY DEFAULT. Two diagnostic modes in cpp/hume.cpp exist to check
 // this code AGAINST a reference implementation -- `solverab` times eigen_small against dsyevd,

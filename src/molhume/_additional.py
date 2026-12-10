@@ -1,11 +1,4 @@
-"""The descriptors that are ours, not RDKit's or Mordred's.
-
-GENERATED -- regenerate with tools/gen_additional.py rather than editing.
-
-A name is here if it appears in neither RDKit's nor Mordred's descriptor list. That is the
-same partition the deduplication used, so `additional_descriptors=False` gives exactly the
-set a user would get from the two upstream catalogs, deduplicated.
-"""
+"""Names of Hume descriptors that are outside the RDKit and Mordred catalogs."""
 
 ADDITIONAL_COLUMNS = (
     'AATS0c',

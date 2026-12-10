@@ -1,86 +1,4 @@
-// The 15 small mordred columns that share one graph and no machinery with Chi:
-//
-//     WalkCount        6   MWC03 MWC05 MWC08 SRW05 SRW07 TSRW10
-//     Constitutional   4   Sp MZ Mv Mp
-//     TopologicalIndex 2   Diameter TopoShapeIndex
-//     WienerIndex      2   WPath WPol
-//     ABCIndex         1   ABCGG
-//
-// SPECIFICATIONS are mordred/{WalkCount,Constitutional,TopologicalIndex,WienerIndex,ABCIndex}.py
-// at 1.2.0, plus mordred/_graph_matrix.py, which is where all five families get their matrices.
-//
-// THERE ARE THREE DIFFERENT GRAPHS IN THESE 55 COLUMNS AND NOTHING SAYS SO OUT LOUD.
-// `Descriptor.explicit_hydrogens` DEFAULTS TO True, and mordred's Context hands a descriptor
-// `Chem.AddHs(mol)` or `Chem.RemoveHs(mol, updateExplicitCount=True)` accordingly. Four of the
-// families here set it False; **Constitutional does not set it at all**, so:
-//
-//     Sp, MZ, Mv, Mp                      -> Chem.AddHs(mol)      HYDROGENS ARE REAL ATOMS
-//     WalkCount / TopologicalIndex /
-//     WienerIndex / ABCIndex / Chi        -> Chem.RemoveHs(mol)
-//     Chi's SUBGRAPH ENUMERATION          -> RemoveHs, and then useHs=False on top (chi.h note 1)
-//
-// This is not a footnote: `MZ` for aspirin is 0.7460, which is sum(Z)/Z_C over TWENTY-ONE atoms,
-// not the 1.1026 you get over the thirteen heavy ones. Getting it wrong is a 48% error, not a
-// last-bit one, and it is invisible in any test that only uses hydrocarbon-free molecules.
-// Constitutional needs no bonds at all, so the hydrogen-added graph never has to be built: the
-// property array is the heavy atoms in their original order followed by `sum(GetTotalNumHs())`
-// copies of the hydrogen value, which is exactly the atom order `Chem.AddHs` produces (it
-// appends) and exactly the array numpy's pairwise sum then walks.
-//
-// ------------------------------------------------------------------------------------------
-// FIVE UPSTREAM FACTS, EACH ONE LOAD-BEARING
-// ------------------------------------------------------------------------------------------
-//
-// 1. `ABCGG` IS BROKEN IN THE PINNED ORACLE AND RETURNS AN ERROR FOR EVERY MOLECULE.
-//    `ABCIndex.py` ends with `return np.float(np.sum(...))`, and `np.float` was REMOVED in numpy
-//    1.24. Under the pin (numpy 1.26.4, forced by mordred 1.2.0's `numpy==1.*`) the descriptor
-//    raises `AttributeError` on every input, so there is no oracle to be exact against as
-//    shipped. `np.float` was never anything but a deprecated alias for the builtin `float`, so
-//    the FIX IS A NO-OP ON THE VALUE: cpp/verify_chiwalk.py restores the alias and compares
-//    against the resulting numbers, exactly as verify_topo3.py restores `np.product` for
-//    MolecularDistanceEdge. This is a dead alias, not an ill-posed definition -- there is one
-//    intended answer and it does not depend on numbering.
-//
-// 2. `np.sum(<generator>)` IS NOT numpy's sum. numpy's `fromnumeric.sum` special-cases a
-//    generator argument and delegates to the BUILTIN `sum`, which starts from the int 0 and adds
-//    left to right. So ABCGG accumulates strictly in BOND INDEX ORDER with no pairwise
-//    reassociation -- the opposite of what the surrounding numpy code would suggest.
-//
-// 3. ...WHEREAS `Constitutional` REALLY IS numpy's sum: `np.sum(P / carbon)` over a contiguous
-//    float64 array, which is numpy's PAIRWISE summation (8 accumulators, 128-element blocks,
-//    recursive halving on a multiple of 8). Its terms are not dyadic, so `Sp`/`Mp`/`Mv` are only
-//    bit-exact if that association is reproduced. `npPairwiseSum` below is a transliteration of
-//    numpy 1.26's `DOUBLE_pairwise_sum`; verify_chiwalk.py checks it against `np.sum` directly.
-//    `MZ` would survive a naive sum (atomic numbers over 6 are dyadic-ish in practice) but is
-//    computed the same way rather than special-cased.
-//
-// 4. UNREACHABLE PAIRS ARE 1e8, NOT INFINITY, AND 17,050 OF cpp/hard.smi's 100,000 MOLECULES ARE
-//    DISCONNECTED. RDKit's `GetDistanceMatrix` fills cross-fragment entries with 1e8 and mordred
-//    passes them straight through, so `Diameter` is literally 100000000 for a salt and `WPath` is
-//    dominated by the fragment count. Both are reproduced -- they are quirks (same answer every
-//    time, a function of the molecule), not ill-posedness. `int(0.5 * D.sum())` stays exact
-//    because every entry is an integer and the total stays under 2^53 for any molecule here.
-//
-// 5. `WalkCount`'s MATRICES ARE INTEGER. `Chem.GetAdjacencyMatrix` returns int32 and
-//    `An.dot(A1)` keeps int32, so the powers, their sums and their traces are exact integers,
-//    and int64 here reproduces them with room to spare -- the largest A^10 entry over the 50
-//    biggest molecules of the corpus is 7,701 against int32's 2.1e9, so mordred's own int32 does
-//    not overflow either and there is no wraparound quirk to copy. Only the final `np.log` is
-//    floating point, on a value both sides agree on bit-for-bit.
-//
-//    THE TRACES ARE NOT COMPUTED BY BUILDING A^10. `trace(A^2p) = ||A^p||_F^2` and
-//    `trace(A^(2p+1)) = <A^p, A^(p+1)>_F` for symmetric A, so powers up to A^5 give every trace
-//    TSRW10 needs; and the three `sum(A^k)` values come from a vector iteration `1 -> A1 -> ...`
-//    that never forms a matrix at all. Identical integers, four sparse-times-dense products
-//    instead of nine.
-//
-// HOUSE RULE 1: all 15 are functions of the molecule -- integer counts, an order-independent
-// integer matrix arithmetic, and one summation order fixed by RDKit's bond indices rather than
-// by a perception. `cpp/verify_chiwalk.py perm` re-runs MORDRED on atom+bond-shuffled and
-// Kekule/aromatic-toggled copies and reports what moves.
-//
-// WHAT THE CALLER MUST SUPPLY: `atom_i` (Z, degree, nH, formal charge) and `bond_i` (u, v) of
-// `Chem.RemoveHs(mol, updateExplicitCount=True)`. Use build_from_rows().
+// Graph descriptors sharing degree, connectivity and walk calculations.
 #ifndef HUME_TOPOMISC_H
 #define HUME_TOPOMISC_H
 
@@ -90,7 +8,7 @@
 #include <limits>
 #include <vector>
 
-#include "../../cpp/chiwalk_tables.h"
+#include "chiwalk_tables.h"
 
 namespace topomisc {
 

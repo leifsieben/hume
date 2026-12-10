@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Focus the repository on the library, tests, packaging and user documentation. Research and
+  paper assets are preserved on `archive/research-2026-12-10`.
+- Move required C++ headers into the source tree and shorten historical implementation notes.
+- Fix the block API's undefined-variable error and reject non-positive batch sizes.
+- The development default Morgan radius is 4; the 1.0.x release line uses radius 3.
+
 ## 1.0.2 — 2026-12-10
 
 Remove the MolPickler format-version allowlist and the preliminary version probe. New RDKit

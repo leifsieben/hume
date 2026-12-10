@@ -1,103 +1,4 @@
-// F_misc: the 81 columns of results/dedupe2/agent_groups.json["F_misc"].
-//
-// THIS GROUP IS NOT A FAMILY.  It is eleven unrelated sub-families that happened to survive the
-// same dedupe, and the only thing they share is this file.  NOTES_misc.md carries the
-// sub-classification and the per-cluster grade; the clusters, in the order they are computed
-// below, are:
-//
-//   S1  scalars        11  Chi0 ExactMolWt NumValenceElectrons VAdjMat VMcGowan mZagreb1
-//                          mZagreb2 ECIndex Radius HybRatio Sv
-//   S2  Chi subgraphs  13  Xch-3d Xch-3dv Xch-4dv Xc-6dv Xpc-6d Xp-1d Xp-3d Xp-7d AXp-0d
-//                          Xp-2dv Xp-3dv Xp-4dv Xp-7dv         -- src/hume_core/chi.h
-//   S3  PathCount       8  MPC5 MPC7 MPC8 MPC10 TMPC10 piPC7 piPC9 TpiPC10
-//                                                          -- src/hume_core/pathcount.h
-//   S4  WalkCount       5  MWC02 MWC04 MWC07 MWC09 TMWC10  -- src/hume_core/topomisc.h
-//   S5  MolDistEdge     5  MDEC-11 MDEC-12 MDEC-13 MDEO-11 MDEN-22
-//   S6  partial charge  4  MinPartialCharge MaxPartialCharge MinAbsPartialCharge
-//                          MaxAbsPartialCharge
-//   S7  fr_* SMARTS     7  fr_lactam fr_benzodiazepine fr_barbitur fr_azo fr_nitro_arom
-//                          fr_phenol_noOrthoHbond fr_phos_ester  -- src/hume_core/frag_matcher.h
-//   S8  ETA averaged   14  AETA_alpha AETA_beta{,_s,_ns,_ns_d} AETA_eta{,_L,_R,_RL,_F,_FL,_B,_BR}
-//                          AETA_dBeta
-//   S9  MolecularId    12  MID AMID MID_h AMID_h MID_C AMID_C MID_N AMID_N MID_O AMID_O
-//                          MID_X AMID_X
-//   S10 BertzCT         1
-//   S11 LogEE_A         1
-//
-// FOUR OF THE ELEVEN ARE NOT NEW MACHINERY, AND THAT IS DELIBERATE.  S2/S3/S4 are sibling
-// columns of families this repository already computes exactly: chi.h accumulates every
-// (shape, order, property) bucket and emits 40 of them, pathcount.h accumulates every path
-// order and emits 11, topomisc.h walks every adjacency power and emits 6.  This file calls
-// those headers and reads the buckets they already fill, rather than carrying a second
-// enumeration that could drift from the verified one.  S5 is the same argument one step weaker:
-// constit.h's `molecularDistanceEdge` computes three of the fifteen MDE columns and this file
-// generalises its loop to five more (a different element and different valence pairs), because
-// its signature is fixed to the three it emits.
-//
-// SPECIFICATIONS, all read rather than recalled (AGENT_CONTRACT house rule 2):
-//   mordred 1.2.0    Chi.py PathCount.py WalkCount.py Constitutional.py TopologicalIndex.py
-//                    ZagrebIndex.py VertexAdjacencyInformation.py EccentricConnectivityIndex.py
-//                    McGowanVolume.py CarbonTypes.py MolecularDistanceEdge.py MolecularId.py
-//                    ExtendedTopochemicalAtom.py BertzCT.py AdjacencyMatrix.py
-//                    _atomic_property.py _graph_matrix.py _matrix_attributes.py
-//                    _base/calculator.py _base/descriptor.py
-//   rdkit 2025.09.2  Chem/Descriptors.py Chem/GraphDescriptors.py Chem/Fragments.py,
-//                    Code/GraphMol/MolProps.cpp (getExactMolWt),
-//                    Code/ML/InfoTheory/InfoGainFuncs.h (InfoEntropy)
-//
-// ------------------------------------------------------------------------------------------
-// SIX THINGS THAT ARE NOT GUESSABLE AND EACH OF WHICH BREAKS EXACTNESS ALONE
-// ------------------------------------------------------------------------------------------
-//
-// 1. RDKit's `InfoEntropy` IS COMPILED WITH FMA CONTRACTION, and BertzCT is a function of it.
-//    Code/ML/InfoTheory/InfoGainFuncs.h reads `accum += -d * log(d)` in one statement, which
-//    clang contracts to `fma(-d, log(d), accum)`.  The uncontracted form disagrees with the
-//    running rdkit on 799 of 3,000 random count vectors (27%); `std::fma` disagrees on 0.
-//    The same applies to `res += nHsToCount * mass_H` at the end of getExactMolWt: without the
-//    fma, ExactMolWt is wrong on 20 of 4,000 corpus molecules.  Both are written as explicit
-//    `std::fma` here so the result does not depend on this file's own -ffp-contract setting.
-//
-// 2. RDKit's ELECTRON MASS IS 0.00054857991 (Code/GraphMol/atomic_data.cpp), which is NOT the
-//    CODATA value 0.000548579909065.  Using CODATA moves ExactMolWt by 5.7e-13 per unit of
-//    formal charge -- 20 ulps at 148 Da, far outside any tolerance.
-//
-// 3. A GASTEIGER FAILURE IS PER CONNECTED COMPONENT, AND THE BOUNDARY DESTROYS WHICH ONE.
-//    RDKit's PEOE iteration propagates a nan along BONDS, so an unparameterised atom nans its
-//    whole fragment and leaves the others alone: `[Se]C` is two nans, but
-//    `O=[Sn]([O-])[O-].[Ca+2]` is four nans and a 2.0, and RDKit's own MinPartialCharge for it
-//    is 2.0.  `src/hume/_extract.py` replaces every non-finite charge with 0.0 and records
-//    `chg_ok = 0` for the molecule, which cannot distinguish "this atom was nan" from "this atom
-//    really is 0.0".  So `chg_ok == 0` is taken here as "all four columns NaN", which is right
-//    for a molecule whose charges are entirely nan and WRONG for a partial failure.  Measured on
-//    the 20,000-molecule corpus: 4 molecules have `chg_ok == 0`, and exactly ONE of them
-//    (`O=[Sn]([O-])[O-].[Ca+2]`) disagrees.  The fold below reads the charge array itself, so it
-//    is already correct for a boundary that stops zeroing; NOTES_misc.md carries the one-line
-//    `_extract.py` change that would close it.
-//
-// 4. `min(chg, minChg)` IN PYTHON IS NOT A NaN-SKIPPING MIN.  `Descriptors._ChargeDescriptors`
-//    folds with the two-argument builtin, whose first argument seeds the accumulator: a nan
-//    charge REPLACES the running minimum and is then itself replaced by the next atom.  It never
-//    matters on this corpus (note 3), but the fold below is written in that order anyway.
-//    The empty molecule keeps upstream's sentinels: MinPartialCharge 500, MaxPartialCharge -500.
-//
-// 5. mordred's ETA FAMILY IS KEKULIZED AND THE BOUNDARY IS NOT.  `EtaBase.kekulize = True`, so
-//    `get_eta_nonsigma_contribute` sees a former aromatic bond as SINGLE (contributing 0) or
-//    DOUBLE (contributing 2.0, because `GetIsAromatic()` survives kekulization).  The Kekule
-//    structure is NOT at the boundary; it is reconstructed with the per-atom identity
-//    constit.h's `nBondsKD` already uses and proves --
-//        takesDouble(i) = tval(i) - nH(i) - round(non-aromatic valence contributions) - nArom(i)
-//    -- which says whether atom i carries the double end of a ring bond.  That is exactly what
-//    beta_ns_i needs.  See `kekuleTakesDouble` below.
-//
-// 6. `require_connected` IS A NaN, NOT AN ERROR, and it covers 26 of these 81 columns (all of
-//    S8, all of S9, and LogEE_A).  mordred's Calculator returns a MissingValue when
-//    `n_frags != 1`, which lands in the matrix as NaN.  `n_frags` is `len(Chem.GetMolFrags(mol))`
-//    -- the connected components of the graph as given -- and is computed here rather than
-//    carried, since it is a BFS over the adjacency this file already builds.
-//
-// WHAT THE CALLER MUST SUPPLY: the boundary's own arrays for the HYDROGEN-SUPPRESSED molecule --
-// `atom_i` (13 columns), `atom_d` (2), `bond_i` (6), `bond_d`, `chg_ok`, and the ring count from
-// the ring CSR.  `build_from_rows()` below takes them in exactly that layout.
+// Miscellaneous graph, mass and fragment descriptors.
 #ifndef HUME_MISC_EXT_H
 #define HUME_MISC_EXT_H
 
@@ -113,10 +14,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../../cpp/chiwalk_tables.h"
-#include "../../cpp/constit_tables.h"
-#include "../../cpp/eigen_small.h"
-#include "../../cpp/frag_prog_types.h"
+#include "chiwalk_tables.h"
+#include "constit_tables.h"
+#include "eigen_small.h"
+#include "frag_prog_types.h"
 #include "chi.h"
 #include "frag_matcher.h"
 #include "pathcount.h"

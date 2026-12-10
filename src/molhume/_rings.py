@@ -1,28 +1,7 @@
-"""The ring list the boundary hands to RingCount, and the repair that makes it deterministic.
+"""Extract deterministic ring lists for the descriptor boundary.
 
-WHY THIS FILE EXISTS AT ALL. `atom_i` carries a per-atom ring COUNT, which is everything the 182
-blocks and the Crippen typer ask of ring perception. mordred's RingCount asks a different
-question: all 49 of its columns are predicates on a RING -- its size, whether ALL of its atoms
-are aromatic, whether ANY is a heteroatom -- and its 28 fused columns additionally need
-|Ri & Rj| for every pair of rings, to build the fusion graph. None of that is recoverable from
-per-atom counts: benzene and cyclohexane have identical `nring` vectors and differ on 6 of the
-49. So RingCount needs the ring SET. It is NOT a second perception -- the set comes from the same
-single RDKit ring perception `nring` is filled from.
-
-`RingInfo().AtomRings()` IS `Chem.GetSymmSSSR`, which is what mordred asks for by name. Verified
-equal on all 100,000 molecules of cpp/hard.smi, and verified to survive RDKit's pickle round trip
-byte-identically -- which is what lets the pickle path take its rings from the blob for free.
-
-THE PROBLEM THIS FILE SOLVES. `Chem.GetSymmSSSR` is not a function of the molecular graph.
-RDKit's `symmetrizeSSSR` adds symmetry-equivalent extra rings to the SSSR basis, and its own
-source admits it "may miss extra rings that would need to swap two (or three...) rings to be
-included". Whether it misses one depends on the order it sees the molecule in. Measured with
-mordred on cpp/hard.smi: 25 of 100,000 molecules move at least one RingCount column under
-renumbering, across five columns (nARing, nG12Ring, n6Ring, n7Ring, n6ARing). The SSSR BASIS is
-stable; what flips is a single extra ring of a size already present.
-
-See cpp/verify_topo3.py for the evidence and the standing checks (`canon`, `gatecheck`, `perm`).
-"""
+Canonical atom ordering stabilizes the ring basis for structures whose symmetric SSSR
+representation depends on input atom order; returned indices refer to the original molecule."""
 from __future__ import annotations
 
 from rdkit import Chem

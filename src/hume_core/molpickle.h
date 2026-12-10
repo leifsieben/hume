@@ -1,57 +1,5 @@
-// A reader for RDKit's MolPickler format, filling HUME's boundary arrays with no Python in the
-// path at all.
-//
-// WHAT THIS REPLACES AND WHY. src/hume/_extract.py asks an RDKit molecule ~300 questions per
-// molecule from Python -- `a.GetAtomicNum()` is a Boost.Python round trip, not arithmetic. That
-// file has already been optimised as far as the approach goes (231 -> 91 us/mol, column-at-a-time
-// unbound `map`), and what is left decomposes into 15 us of building atom and bond WRAPPER
-// OBJECTS THAT READ NOTHING plus per-column passes within a small factor of that floor. The only
-// way past it is not to touch an RDKit object from Python at all:
-//
-//     m.ToBinary(PrivateProps | AtomProps | ComputedProps | NoConformers)
-//
-// serialises the graph, aromaticity, hybridisation, ring info, CIP codes and Gasteiger charges in
-// one C++ call, and this header turns that blob straight into the same arrays.
-//
-// The header version is metadata, not an acceptance gate. The parser reads the content
-// and retains its bounds, tag and structural checks.
-//
-// WHAT IS IN THE PICKLE AND WHAT IS NOT, per boundary field. Verified field by field against
-// extract() on 98,905 + 100,000 molecules by cpp/verify_molpickle.py:
-//
-//   IN THE PICKLE   Z, formal charge, CHIRAL TAG, hybridisation, aromatic flag, isotope,
-//                   explicit H count, EXPLICIT valence, IMPLICIT valence, no-implicit flag, bond
-//                   endpoints, bond type, bond aromatic flag, bond conjugation flag, bond stereo,
-//                   the ring atom lists, and -- in the per-atom property section -- `_CIPCode`,
-//                   `_GasteigerCharge` and the `_ChiralityPossible` bit.
-//   NOT IN IT, AND NOT MAKEABLE TO BE: RDKit's NEW potential-stereo perception
-//                   (`FindPotentialStereo` / `FindPotentialStereoBonds`), which `SPS` reads.
-//                   Running it on the molecule before ToBinary would set STEREOANY on bonds that
-//                   have no stereo, i.e. would overwrite `bond_s`. It crosses the boundary as two
-//                   separate arrays; see src/hume/_extract.py's `_potential_stereo`.
-//   DERIVED HERE    degree (count the bonds), total H count (explicit + implicit valence, unless
-//                   noImplicit), TOTAL VALENCE (explicit + implicit valence, same guard), atom
-//                   ring membership and RING COUNT (count the pickled rings an atom appears in),
-//                   bond ring membership (the pickled rings name atoms; the bonds are the
-//                   consecutive pairs, which is exactly how RDKit's own depickler rebuilds them),
-//                   mass (Z + isotope through cpp/pickle_tables.h), bond order (BondType through
-//                   the same header), and the SMARTS bond code.
-//   NOT IN IT       nothing that the boundary needs. There is no field left on the Python side.
-//
-// TOTAL VALENCE COST THIS FILE NOTHING, and that is a measurement rather than a hope. SMARTS `v`
-// is the one fragment-pattern primitive the (n_atoms, 9) boundary could not answer, and the fix
-// on the reference path is one more Python call per atom -- but here the two halves were ALREADY
-// IN THE BLOB and were being skipped: property-flag bit 5 is `getExplicitValence()` and bit 6 is
-// `getImplicitValence()`, and RDKit's `getTotalValence()` is exactly their sum (0 of 575,571
-// atoms of cpp/hard.smi disagree). So the reader stopped throwing bit 5 away instead of asking
-// _extract.py to serialise a tenth field; cpp/verify_molpickle.py compares the result against
-// `Atom.GetTotalValence()` column-wise on both corpora.
-//
-// ONE SURPRISE WORTH THE LINE. `_GasteigerCharge` is a COMPUTED property, not a private one, so
-// `PrivateProps | AtomProps` does NOT contain it -- that flag pair pickles CIP codes and stops.
-// ComputedProps is required, and it costs: the blob goes from 452 to 5034 bytes/mol, because
-// every atom then also carries `_GasteigerHCharge`, `_CIPRank` and a `__computedProps` vector of
-// their names. That is the price of the charges and it is paid knowingly; see cpp/bench_molpickle.py.
+// Read RDKit molecule blobs into Hume boundary arrays.
+// Version metadata is ignored; bounds, tags and content structure are validated.
 #ifndef HUME_MOLPICKLE_H
 #define HUME_MOLPICKLE_H
 
@@ -62,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include "../../cpp/pickle_tables.h"
+#include "pickle_tables.h"
 
 // MolPickler writes little-endian regardless of host (StreamOps.h swaps on write), and this
 // reader memcpy's straight out of the buffer. Every platform the wheels target is little-endian;

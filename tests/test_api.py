@@ -673,11 +673,26 @@ def test_versioned_names_never_warn():
 
 
 def test_the_shipped_column_lists_match_the_specs():
-    """results/*.txt is what the other project reads; it must not drift from the package."""
+    """Frozen column-set fixtures preserve saved model feature schemas."""
     import pathlib
-    root = pathlib.Path(__file__).resolve().parents[1] / "results"
+    root = pathlib.Path(__file__).parent / "data" / "column_sets"
     for fn, spec in (("hume_default_622.txt", "default-v2"), ("hume_small_408.txt", "small-v1"),
                      ("hume_minimal_256.txt", "minimal-v3")):
         names = [l.strip() for l in (root / fn).read_text(encoding="utf-8").splitlines()
                  if l.strip() and not l.startswith("#")]
         assert tuple(sorted(names)) == tuple(sorted(molhume.column_set(spec))), fn
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+@pytest.mark.parametrize("function", [molhume.featurize, molhume.featurize_blocks,
+                                       molhume.featurize_all])
+def test_batch_size_must_be_positive(function, batch_size):
+    with pytest.raises(ValueError, match="batch_size"):
+        function(["CCO"], batch_size=batch_size)
+
+
+def test_block_readers_agree():
+    direct, names = molhume.featurize_blocks(SMIS)
+    api, api_names = molhume.featurize_blocks(SMIS, reader="api")
+    assert names == api_names and direct.shape == (len(SMIS), 178)
+    np.testing.assert_array_equal(direct, api)

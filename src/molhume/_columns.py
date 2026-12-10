@@ -1,16 +1,6 @@
-"""The 178 verified block columns, in the order the C++ emits them.
+"""Names of the 178 block descriptors in C++ output order.
 
-GENERATED, NOT TYPED, and the distinction is the point. The order is defined in exactly one
-place -- `blocks_row()` in src/hume_core/hume_blocks.h -- and these names were emitted from the
-same module NAMES lists that cpp/verify_hume.py builds its SPEC from, so the package cannot
-disagree with the harness about which number is which. Regenerate rather than edit:
-
-    python -c "import chi, cycles, conjugation, stereo, resistance; ..."   # see git history
-
-ONE PAIR SHARES A NAME AND IS NOT THE SAME DESCRIPTOR: BalabanJ and BalabanJ_mordred. Same
-formula, weighted against unweighted distance matrix -- 2.888052 against 1.925368 on
-naphthalene. Both are verified against RDKit; the second reproduces mordred's argument choice.
-"""
+BalabanJ and BalabanJ_mordred use weighted and unweighted distance matrices respectively."""
 from __future__ import annotations
 
 COLUMNS: tuple[str, ...] = (

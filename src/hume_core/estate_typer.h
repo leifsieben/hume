@@ -1,87 +1,4 @@
-// The E-state atom typer, as a header the extension can call.
-//
-// WHAT THIS IS AND WHY IT EXISTS. The E-state INDEX is already native -- `estate_from()` in
-// hume_blocks.h, verified exact. What was missing is the TYPER: the 79 SMARTS patterns that
-// decide whether an atom is an `sCH3`, a `dsCH`, an `aaN` or nothing at all. mordred's 50
-// surviving `EState` columns are aggregations over those type strings:
-//
-//     N<t> = number of atoms whose type tuple contains t      <- TYPER ONLY, no index at all
-//     S<t> = sum of the E-state index over those atoms        <- typer + the existing index
-//
-// so 29 of the 50 need nothing from this file's neighbours. The family sat in PREDICT because
-// nobody had ported this, not because it is expensive: see verification/blocks.py's classify().
-//
-// WHERE THE RULES COME FROM. mordred/EState.py has no typer -- `EStateCache.calculate` is
-// `return EState.TypeAtoms(self.mol), EState.EStateIndices(self.mol)`. So the specification is
-// `rdkit/Chem/EState/AtomTypes.py`, whose `_rawD` is 79 (name, SMARTS) pairs, and `TypeAtoms`,
-// which runs each pattern with `GetSubstructMatches(patt, uniquify=0)` and records the pattern
-// name for `match[0]`, dropping duplicates. An atom therefore gets a possibly-empty,
-// possibly-multiple TUPLE of names, in pattern order. That is what this file reproduces.
-//
-// FIVE THINGS THE PATTERNS MEAN THAT THEIR NAMES DO NOT SAY. All five are decoded from RDKit's
-// own parse tree by cpp/verify_estate.py, not inferred from the type strings:
-//
-//   1. `[SeD2H0]` and friends (Li, Be, Si, Ge, As, Se, Sn, Pb) parse to ELEMENT-NUMBER queries
-//      with NO aromaticity constraint, while C/N/O/S/B/P/F/Cl/Br/I parse to ALIPHATIC ones. So
-//      `aaSe` really does fire on selenophene's aromatic `[se]`, and `aaS` reaches thiophene
-//      only through the explicit `s` in its `[S,sD2H0]`.
-//   2. `aaNH`/`aaN`/`aasN`/`aaO`/`aaS` are written `[N,nD2H0]` -- no semicolon. That parses as
-//      `N` OR (`n` AND `D2` AND `H0`): the ALIPHATIC alternative carries no degree or H
-//      constraint whatsoever. `aaCH`/`aasC`/`aaaC` use `[C,c;D2H0]` and do not have this. The
-//      difference is reproduced, not tidied up; it is why five rows carry two Alts.
-//   3. SMARTS `:` is a BOND-ORDER query (`getBondType() == AROMATIC`), not `getIsAromatic()`.
-//      This is a DIFFERENT question from the one cpp/crippen.cpp's bond code answers, and the
-//      two disagree on a SINGLE-typed bond that carries the aromatic flag. `btype` below is the
-//      bond TYPE and only the bond type.
-//   4. `ddsN` and `ddssS` are the only patterns needing NEIGHBOUR IDENTITY: two of their
-//      branches are `~[OD1H0]`, a terminal H-free oxygen reached by ANY bond. The bond order is
-//      deliberately unconstrained, which is how `CN(=O)=O` and `C[N+](=O)[O-]` both type `ddsN`.
-//      (`aasN` is also marked `# mod` upstream, but its modification is the `-,:` last bond.)
-//   5. SMARTS is SUBSTRUCTURE matching with DISTINCT query atoms, so an atom matches when its
-//      bonds admit a system of distinct representatives for the branch specs -- NOT when it has
-//      enough bonds of each kind counted independently. The two differ as soon as two branch
-//      specs overlap, which `ddssS` does on a sulfur whose four neighbours are all terminal
-//      oxygens. `assign()` below is that matching; it is a search, not a tally.
-//
-// HOW IT IS KEPT HONEST. The 79 patterns live in the GENERATED cpp/estate_tables.h, decoded from
-// RDKit's parse tree, carrying the RDKit version and the sha256 of AtomTypes.py. This file
-// duplicates only the central-atom predicate, once per row, stored beside the SMARTS string it
-// implements -- and `selfCheck()` does not merely compare those strings. It evaluates every
-// hand-written predicate against the generated Alt spec over the ENTIRE input domain
-// (z 0..95 x aromatic x degree 0..9 x H 0..5, 11,520 states per row), so a predicate that
-// disagrees with the table anywhere at all fails at load rather than on some molecule nobody
-// tried. It also proves the z-dispatch never hides a row that would have matched.
-//
-// WHAT THE CALLER MUST SUPPLY -- all five already exist in _extract.py / bindings.cpp:
-//
-//   z      atomic number                     GetAtomicNum()
-//   arom   GetIsAromatic()                   (used only by the element primitives, see 1/2)
-//   nH     GetTotalNumHs(False)              hume_blocks.h's `nH`; `finish()` turns it into the
-//                                            SMARTS H count by adding neighbouring H ATOMS
-//   start/nbr   CSR adjacency, from which SMARTS `D` == degree is start[i+1]-start[i]
-//   btype  bond TYPE bits, per half-edge     BT_SINGLE/DOUBLE/TRIPLE/AROMATIC, 0 for anything
-//                                            else (DATIVE occurs in cpp/hard.smi). NOT the same
-//                                            as _extract.py's `bcode`; use btypeFromBcode().
-//
-// HOW TO CALL IT (this file is not wired into bindings.cpp or hume_blocks.h on purpose).
-// Every input is already at the boundary as of the (n_atoms, 2) / (n_bonds, 5) layout --
-// `atom_i` columns A_Z, A_DEG, A_NH, A_AROM and `bond_i` columns B_U, B_V, B_CODE. The fill is
-// crippen_fill() with `chg`/`tx` dropped and one line changed, so the cheapest wiring is to
-// build both typers' Mol in the same pass over the same rows:
-//
-//     esttyper::selfCheck();                       // once, at module load, next to criptyper's
-//     esttyper::Mol em; em.alloc(n, 2 * nb);
-//     em.z[i] = r[A_Z]; em.arom[i] = r[A_AROM]; em.nH[i] = r[A_NH];   // CSR exactly as crippen
-//     em.btype[e] = esttyper::btypeFromBcode((uint8_t)r[B_CODE]);     // NOT the raw bcode
-//     em.finish();                                 // derives the SMARTS H count
-//     esttyper::aggregate(em, S.data(), N79, S79); // S = estate_from()'s per-atom index
-//
-// A_DEG is not stored: SMARTS `D` is the CSR degree, which `alloc`+`start` already give, and
-// reading both would be two sources for one number. The harness asserts they agree.
-//
-// `N79[t]` is then mordred's `N<name>` and `S79[t]` its `S<name>` for
-// `estate_tbl::ROWS[t].name`, for all 79 types in one pass over the molecule. Pass `nullptr`
-// for the index and for S79 if only the 29 count columns are wanted -- they never read it.
+// RDKit E-state atom typing against the bundled SMARTS definitions.
 #ifndef HUME_ESTATE_TYPER_H
 #define HUME_ESTATE_TYPER_H
 
@@ -95,7 +12,7 @@
 
 // The patterns themselves. Generated by cpp/verify_estate.py from RDKit's own parsed queries;
 // included from cpp/ rather than copied so there is exactly one of it in the repository.
-#include "../../cpp/estate_tables.h"
+#include "estate_tables.h"
 
 namespace esttyper {
 

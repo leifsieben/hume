@@ -1,54 +1,4 @@
-// Mordred's Autocorrelation block as a header the extension can call: 6 variants x 9 lags x
-// 10 weights = 540 columns, on the HYDROGEN-ADDED graph.
-//
-// WHAT THIS IS. cpp/ac.cpp was a standalone program -- a text loader, this computation, and a
-// main(). Its arithmetic is verified against cpp/ac_reference.py, which was written first and
-// confirmed against Mordred to 2.2e-16 over 3,402 cells. This header is its computation half,
-// lifted out of the I/O exactly the way hume_blocks.h was lifted out of cpp/hume.cpp's text
-// loader. cpp/ac.cpp now INCLUDES this file rather than carrying a copy: it keeps its main(),
-// its `mols_h.txt` loader and its verify/bench modes, so the evidence is intact and there is
-// only one copy of the accumulation to keep correct. A verbatim copy would have needed a drift
-// guard; a shared header cannot drift.
-//
-// THE GRAPH IS NOT THE BOUNDARY'S GRAPH, and that is the whole difficulty. mordred sets
-// `explicit_hydrogens = True` for this family, so aspirin is 21 atoms here and 13 in every other
-// block. src/hume/_extract.py therefore serialises a SECOND molecule per input -- `Chem.AddHs(m)`
-// with its own Gasteiger charges -- and bindings.cpp parses that blob with the same
-// molpickle.h reader. See the note on `Pickles.h_blobs` for why the charges cannot simply be
-// derived from the heavy-atom molecule's.
-//
-// ONE PASS OVER PAIRS, NOT NINE LAGS x TEN WEIGHTS OF MATRIX WORK. The obvious implementation
-// builds B_k = (D == k) for each lag and evaluates w^T B_k w per weight: 90 matrix products of
-// an n x n matrix. Instead every unordered pair is visited once, its distance read, and the ten
-// weights accumulated into that lag's bucket -- O(n^2 * 10) rather than O(n^2 * 90), and the
-// distance matrix is traversed a single time.
-//
-// The conventions that are not guessable, all inherited from cpp/ac_reference.py:
-//   * lag 0 is NOT halved; every other lag is. Delta_0 = A, not A/2.
-//   * GATS divides by 4*gsum, because the gmat sum double-counts each pair.
-//   * GATS normalises by (A - 1); MATS normalises by A. Two different denominators in one family.
-//
-// A WEIGHT WITH A NON-FINITE ATOM IS NaN FOR ITS 54 COLUMNS, NOT A DROPPED MOLECULE. mordred
-// fails one AtomicProperty at a time, so a selenium molecule loses the 54 `se` columns and keeps
-// the other 486. `Z` is the one weight that can never take this path -- GetAtomicNum() is never
-// NaN, so its 54 columns survive every molecule; see ac_weights.h.
-//
-// ALL TWELVE WEIGHTS ARE HERE. This header computed nine for a while and said so; the tenth, `Z`,
-// closes the 52 members of the 865 that were the last Autocorrelation gap
-// ({ATS,AATS,ATSC,AATSC} x lags 0-8 + {MATS,GATS} x lags 1-8, all suffixed `Z`; mordred defines
-// no MATS0/GATS0, so it is 52 of the 54 emitted). Adding it re-shaped cpp/values_ac.txt from 486
-// columns to 540, which is why it was deferred rather than difficult: the artifact whose md5
-// proved the header lift changed nothing had to be regenerated.
-//
-// WHAT IS PROVEN ABOUT THE 486, EXACTLY. Projecting the new 540-column values_ac.txt back onto
-// its 486 non-`Z` columns -- same %.12g text, drop every tenth field -- reproduces the old md5
-// 7f08884f8700c23fd41e2a5315870a2e BYTE FOR BYTE over all 98,905 molecules. Adding the tenth
-// weight moved no cell of the other nine. That is a statement about this file's arithmetic and
-// it stands on its own; the mordred grade of the 54 new columns is cpp/verify_ac.py's to make
-// and belongs in docs/notes/PORT_STATUS.md next to its version banner, not asserted here.
-//
-// `Z` is APPENDED as weight index 9 rather than inserted in mordred's getter order, so no
-// pre-existing column changed its name.
+// Autocorrelation descriptors on the hydrogen-added graph, following Mordred definitions.
 #ifndef HUME_AUTOCORR_H
 #define HUME_AUTOCORR_H
 
@@ -59,7 +9,7 @@
 // The ten weight vectors and the element tables they read, generated from mordred itself by
 // cpp/gen_ac_tables.py. Included from cpp/ rather than copied so there is exactly one of each in
 // the repository -- the same arrangement crippen_typer.h has with cpp/crippen_tables.h.
-#include "../../cpp/ac_weights.h"
+#include "ac_weights.h"
 
 namespace autocorr {
 

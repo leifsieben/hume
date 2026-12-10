@@ -1,110 +1,5 @@
-// A SMARTS substructure matcher: ONE evaluator, run against whichever compiled query program it
-// is bound to.
-//
-// TWO PROGRAMS GO THROUGH IT TODAY, and that is the reason `Matcher` takes a bound
-// `frag_prog_types::Program` reference rather than reading one namespace's tables at global
-// scope, which is how this file started:
-//
-//     cpp/frag_program.h        74 `rdkit_core` fragment/pattern descriptors, counted as
-//                               len(GetSubstructMatches(patt, uniquify=True))
-//     cpp/qed_alert_program.h   rdkit.Chem.QED.StructuralAlertSmarts, all 116, counted as a
-//                               BOOLEAN per pattern -- QED.py sums HasSubstructMatch, so
-//                               `hasMatch()` and not `matchCount()`
-//
-// A second subgraph-isomorphism implementation for the alerts would have been two things to
-// verify and two places for a divergence to hide.  Both programs are compiled by the same
-// cpp/gen_frag_program.py, from the same parser, validated the same way against RDKit's own
-// DescribeQuery() parse tree.
-//
-// WHY A REAL MATCHER, when crippen_typer.h and estate_typer.h deliberately avoid one.  Those two
-// decode a fixed pattern set into predicates over (element, aromaticity, degree, H-count, charge)
-// plus a one-step neighbour query, because every E-state and Crippen pattern is one central atom
-// with a flat bracket expression and at most a branch.  The fragment patterns are not that.
-// Measured from RDKit's own parse trees by cpp/gen_frag_program.py:
-//
-//     * 17 of the 74 patterns have a CYCLIC query graph -- `c1ccccc1`, `n1ccccc1`, `O1CC1`,
-//       `[c&R2]12[c&R1]...`.  A ring closure cannot be checked by walking outward from a centre;
-//       it is subgraph isomorphism.
-//     * 21 patterns use RECURSIVE SMARTS, nested to depth 3, 102 occurrences over 76 distinct
-//       sub-queries.  `fr_phos_acid` alone has 20.
-//     * the largest single (sub)pattern is 18 query atoms.
-//     * 19 distinct query primitives appear, including ring-membership counts (`[R1]`, `[R2]`)
-//       and bond-in-ring (`-!@`), which neither existing typer has any notion of.
-//
-// So this file implements the general thing: a query-tree evaluator over the 20 opcodes in
-// cpp/frag_program.h, plus backtracking subgraph isomorphism, plus memoised recursive queries.
-//
-// WHAT "COUNT" MEANS, and it is the one thing most likely to be got wrong.  RDKit counts every
-// one of these patterns as
-//
-//     len(mol.GetSubstructMatches(patt, uniquify=True))
-//
-// which is the number of distinct ATOM SETS, not the number of embeddings.  Two different
-// mappings of the query onto the same set of molecule atoms count once.  `matchCount()` below
-// therefore collects sorted atom-index tuples into a set.  Measured on cpp/hard.smi: for all 74
-// patterns the uniquify=True count equals the number of distinct sorted match tuples, so
-// uniquification here is well-posed and cannot depend on search order.
-//
-// AND THE TRAP THAT ISN'T SPRUNG, recorded because it would be near-impossible to spot later.
-// `GetSubstructMatches` defaults to `maxMatches=1000`, and TRUNCATION HAPPENS BEFORE
-// UNIQUIFICATION.  If a pattern ever exceeded 1000 raw embeddings on some molecule, RDKit's
-// count would silently become a function of which embeddings the search found first -- i.e.
-// order-dependent, i.e. not a function of the molecule at all.  Measured: the largest raw
-// (uniquify=False) embedding count over every pattern and every one of the 100,000 molecules in
-// cpp/hard.smi is 180.  There is a 5.5x margin.  `matchCount()` asserts if it ever sees 1000, so
-// that the day a corpus does spring this trap it fails loudly instead of quietly disagreeing.
-//
-// WHAT THE CALLER MUST SUPPLY.  Every column is at the boundary as of the (n_atoms, 10) `atom_i`
-// / (n_bonds, 5) `bond_i` layout -- `tval` is the tenth, added for this family:
-//
-//   z      A_Z      GetAtomicNum()
-//   deg    A_DEG    GetDegree()          -- SMARTS `D`
-//   nH     A_NH     GetTotalNumHs(False)
-//   fchg   A_FCHG   GetFormalCharge()
-//   arom   A_AROM   GetIsAromatic()
-//   nring  A_NRING  RingInfo::NumAtomRings(i)   -- SMARTS `R<n>`; the BOOLEAN A_RING cannot
-//                                                  answer `[R1]` vs `[R2]`.  It also answers
-//                                                  SMARTS `r` (AtomInRing), which is `!= 0` of
-//                                                  the same count and is RDKit's own definition
-//   tval   A_TVAL   GetTotalValence()    -- SMARTS `v`; see below
-//   iso    A_ISO    GetIsotope()         -- SMARTS `[15N]`; see below
-//   bond   B_U/B_V/B_RING/B_CODE
-//
-// `border` is NOT a boundary column and must not become one: it is RDKit's Bond::BondType integer
-// (AROMATIC = 12), and `esttyper::btypeFromBcode()` already turns `bond_i`'s B_CODE into exactly
-// that number -- verified equal on all 3,090,892 bonds of cpp/hard.smi.  One converter, not two.
-//
-// and two are DERIVED here rather than carried, because they are exact functions of the above
-// and a second source would be a second thing to keep in step.  Both verified over 575,571 atoms
-// of cpp/hard.smi against RDKit, 0 mismatches:
-//
-//   X (SMARTS total degree) = deg + nH                 == GetTotalDegree()
-//   H (SMARTS H count)      = nH + #neighbours with z==1   == GetTotalNumHs(True)
-//
-// THE FIRST COLUMN THAT IS NOT DERIVABLE is SMARTS `v`, total valence, and it is why the boundary
-// grew a tenth `atom_i` column rather than this file growing a reconstruction.  The obvious one
-// -- round(sum of incident bond orders) + nH -- is WRONG on 11,238 of those same 575,571 atoms,
-// because RDKit folds aromatic bond contributions and hydrogens together under its own rounding
-// rule.  Pyrrole's `[nH]`: two aromatic bonds sum to 3.0 and it carries one H, and RDKit's total
-// valence is 3, not 4.  `v` is used by `fr_Imine` (`[Nv3]`), `NumHDonors` (`v3`, `v4`) and
-// `NumHAcceptors` (`v2`, `v3`), so it cannot be dropped either.  It reaches the boundary as
-// `Atom.GetTotalValence()` on the reference path and as the pickle's own explicit + implicit
-// valence on the fast path; the two agree column-wise on both corpora (cpp/verify_molpickle.py).
-//
-// THE SECOND IS SMARTS ISOTOPE, and the QED alert set is what needed it: alerts 112-115 are
-// `[15N]`, `[13C]`, `[18O]` and `[34S]` and nothing else.  The boundary's `mass` column can say an
-// atom IS labelled -- constit.h's `exactMolWt` uses exactly that test, `mass != AWEIGHT[z]` -- but
-// not labelled with WHAT, and recovering the mass number by searching RDKit's isotope-mass table
-// backwards would put an injectivity argument where a value RDKit already has would do.  So it
-// became the ELEVENTH `atom_i` column, the same call the tval addition made.  It is FREE on the
-// fast path: molpickle.h was already decoding atom property-flag bit 8 into a local to compute
-// `mass`, and now writes that local out instead of dropping it.
-//
-// SMARTS BOND SEMANTICS, same trap cpp/estate_tables.h documents.  `:` is BondOrder 12
-// (Bond::AROMATIC), a bond TYPE query, not a getIsAromatic() query; and the default bond written
-// between two atoms is `SingleOrAromaticBond`, which is a third thing again.  On this corpus the
-// two questions never disagree -- bondType==AROMATIC matched GetIsAromatic() on 155,276 of
-// 155,276 bonds -- but they are different questions and are kept distinct here.
+// SMARTS matching for the bundled fragment and QED alert programs.
+// Counting follows RDKit matching semantics, including its embedding limit.
 #ifndef HUME_FRAG_MATCHER_H
 #define HUME_FRAG_MATCHER_H
 
@@ -118,7 +13,7 @@
 #include <mutex>
 #include <vector>
 
-#include "../../cpp/frag_prog_types.h"
+#include "frag_prog_types.h"
 
 namespace fragmatch {
 
