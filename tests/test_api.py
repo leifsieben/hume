@@ -506,7 +506,7 @@ def test_a_corrupt_pickle_loses_its_row_and_only_its_row():
     mols = [Chem.MolFromSmiles(s) for s in ("CCO", "c1ccccc1", "CCN")]
     p = extract_pickles(mols, stereo=False)
     blobs = list(p.blobs)
-    blobs[1] = blobs[1][:12] + b"\xff" * 8 + blobs[1][20:]      # corrupt the middle molecule
+    blobs[1] = b"\x00" * 4 + blobs[1][4:]  # corrupt the endian marker, not version metadata
     errs = []
     X = _core.all_from_pickles(blobs, p.rings.ring_moff, p.rings.ring_ptr, p.rings.ring_at,
                                p.h_blobs, p.stereo_a, p.stereo_b, errors_out=errs, threads=1)

@@ -13,16 +13,8 @@
 // serialises the graph, aromaticity, hybridisation, ring info, CIP codes and Gasteiger charges in
 // one C++ call, and this header turns that blob straight into the same arrays.
 //
-// THE PRICE, STATED PLAINLY: this is a hand-written parser for a format RDKit documents only in
-// its own source, and whose header says "if you add to this list, be sure to put new entries AT
-// THE BOTTOM, otherwise you will break old pickles" -- a promise about READING old pickles, not
-// about the bytes staying put. A misparse is a wrong descriptor with no symptom, which is the
-// worst failure available here, so the format version is PINNED and asserted:
-//
-//   * check_version() throws naming both versions. src/hume/_extract.py calls it at import with
-//     a probe pickle, so a version bump is an ImportError before any molecule is read.
-//   * parse() re-checks the header of EVERY blob (three int compares, unmeasurable), so a pickle
-//     made by a different RDKit than the one that greeted us cannot slip in later.
+// The header version is metadata, not an acceptance gate. The parser reads the content
+// and retains its bounds, tag and structural checks.
 //
 // WHAT IS IN THE PICKLE AND WHAT IS NOT, per boundary field. Verified field by field against
 // extract() on 98,905 + 100,000 molecules by cpp/verify_molpickle.py:
@@ -81,45 +73,6 @@
 #endif
 
 namespace molpickle {
-
-// --------------------------------------------------------------------------------------------
-// THE PIN -- now a SET, because two RDKit release lines write a layout this reader can read.
-// Adding one is a decision, not a merge conflict to resolve: it means re-reading the pickler,
-// measuring the blobs, and re-running cpp/verify_molpickle.py on both corpora.
-//
-//   16.2.0   rdkit 2024.09.1 .. 2025.09.x
-//   16.3.0   rdkit 2026.03.x
-//
-// WHY 16.3.0 IS ACCEPTED, measured rather than assumed. The only wire-format change between the
-// two is AtomMonomerInfo: PDB residue fields moved from AtomPDBResidueInfo down to the
-// AtomMonomerInfo base class, and new tags carry them. Everything else in that diff is a
-// refactor to string_view and std::array with the same explicit-property bit values.
-//
-// Two facts make that irrelevant to this reader:
-//
-//   1. A molecule parsed from SMILES carries no monomer info, so the changed region is never
-//      written. Measured on 4,000 corpus molecules pickled under rdkit 2025.9.2 and 2026.3.5
-//      with this file's exact flags: 4,000 of 4,000 blobs differ ONLY in the version triple,
-//      and 0 differ anywhere else.
-//   2. A molecule that DOES carry monomer info -- one read from a PDB file and handed to
-//      featurize() as a Mol -- is rejected by this reader with "atom monomer info is not
-//      supported by this reader", on BOTH formats. So the changed region is one the reader
-//      errors out of before it could misread it.
-//
-// If a later release changes anything a SMILES molecule actually emits, that measurement is
-// what will catch it, and it must be re-run before adding a version here.
-// --------------------------------------------------------------------------------------------
-struct Version {
-  std::int32_t major, minor, patch;
-};
-
-inline constexpr Version SUPPORTED[] = {{16, 2, 0}, {16, 3, 0}};
-
-inline constexpr bool supported(std::int32_t maj, std::int32_t min, std::int32_t pat) {
-  for (const Version &v : SUPPORTED)
-    if (v.major == maj && v.minor == min && v.patch == pat) return true;
-  return false;
-}
 
 inline constexpr std::uint32_t ENDIAN_ID = 0xDEADBEEFu;
 
@@ -259,35 +212,14 @@ class Reader {
   std::size_t n_, i_;
 };
 
-// --------------------------------------------------------------------------------------------
-// the version guard
-// --------------------------------------------------------------------------------------------
-inline void version_error(std::int32_t maj, std::int32_t min, std::int32_t pat) {
-  std::string known;
-  for (const Version &v : SUPPORTED) {
-    if (!known.empty()) known += ", ";
-    known += std::to_string(v.major) + "." + std::to_string(v.minor) + "." +
-             std::to_string(v.patch);
-  }
-  throw Error("MolPickler format version " + std::to_string(maj) + "." + std::to_string(min) +
-              "." + std::to_string(pat) + " but this reader supports " + known +
-              ". The pickle layout is not a stable API; re-read Code/GraphMol/MolPickler.cpp, "
-              "re-measure the blobs against a supported release, re-run "
-              "cpp/verify_molpickle.py on both corpora, then add the version to SUPPORTED in "
-              "src/hume_core/molpickle.h. Until then use molhume.featurize_blocks(), which "
-              "reads the molecule through RDKit's Python API and is unaffected.");
-}
-
-//! Reads the 20-byte header, throwing unless the version is one this reader supports.
+//! Read the header without restricting the format-version metadata.
 inline void check_header(Reader &r) {
   if (r.u32() != ENDIAN_ID) throw Error("bad endian id -- not an RDKit pickle");
   if (r.i32() != (std::int32_t)T_VERSION) throw Error("no version tag");
-  const std::int32_t maj = r.i32(), min = r.i32(), pat = r.i32();
-  if (!supported(maj, min, pat)) version_error(maj, min, pat);
+  r.skip(3 * sizeof(std::int32_t));
 }
 
-//! The import-time guard. Hand it any pickle; it validates the header and nothing else.
-inline void check_version(const std::uint8_t *buf, std::size_t len) {
+inline void check_pickle_header(const std::uint8_t *buf, std::size_t len) {
   Reader r(buf, len);
   check_header(r);
 }

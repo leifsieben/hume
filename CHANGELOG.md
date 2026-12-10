@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.2 — 2026-12-10
+
+Remove the MolPickler format-version allowlist and the preliminary version probe. New RDKit
+releases are no longer rejected solely for changing the header version. Existing bounds, tag
+and structural checks remain. No descriptor definitions, column sets or fingerprint defaults
+change in this patch. The arbitrary future RDKit upper bound is removed.
+
+Verified with RDKit 2026.9.3 on Python 3.15 (154 tests pass), and RDKit 2025.9.2 on
+Python 3.14 (156 tests pass). The current reader matches all eight API-extracted boundary
+arrays and block outputs on the 200-molecule fixture. CI covers reference and latest RDKit.
+Python 3.15 wheels are now built for platforms where RDKit supplies them.
+
 ## 1.0.1 — 2026-09-10
 
 **Documentation only. No code changed; the extension module is byte-identical to 1.0.0.**

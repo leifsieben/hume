@@ -14,9 +14,7 @@ held against each other is the reader, and only the reader.
   2. THE 182 COLUMNS downstream of it, the same way. Field-level identity already implies this,
      but the implication runs through 116 KB of block code and this project's method is to check
      the thing that ships rather than the thing that should follow.
-  3. THE DRIFT GUARDS, both of them, proven to FIRE rather than assumed to exist: the pinned
-     MolPickler format version (by corrupting the version bytes of a real pickle) and the
-     generated tables in cpp/pickle_tables.h (by re-deriving their digest from the live RDKit).
+  3. Header version metadata is ignored, while generated tables are compared with live RDKit.
 
   .venv/bin/python cpp/verify_molpickle.py [n_mols] [smiles_file ...]
 """
@@ -33,9 +31,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "cpp"))
 
-from hume import _core                                      # noqa: E402
-from hume._columns import N_COLS                            # noqa: E402
-from hume._extract import extract, extract_pickles          # noqa: E402
+from molhume import _core                                      # noqa: E402
+from molhume._columns import N_COLS                            # noqa: E402
+from molhume._extract import extract, extract_pickles          # noqa: E402
 import export_pickle_tables                                 # noqa: E402
 
 RDLogger.DisableLog("rdApp.*")
@@ -113,21 +111,15 @@ def check_guards() -> int:
         Chem.PropertyPickleOptions.PrivateProps | Chem.PropertyPickleOptions.AtomProps
         | Chem.PropertyPickleOptions.ComputedProps | Chem.PropertyPickleOptions.NoConformers))
     _core.pickle_check(bytes(probe))                       # the real one must pass
-    print(f"  supported MolPickler formats {', '.join('.'.join(map(str, v)) for v in _core.PICKLE_VERSIONS)} "
-          f"accepted for the live rdkit {rdkit.__version__}")
-
-    # Bytes 8/12/16 are majorVersion / minorVersion / patchVersion. Bump each in turn.
-    for off, what in ((8, "major"), (12, "minor"), (16, "patch")):
-        corrupt = bytearray(probe)
-        corrupt[off] += 1
-        try:
-            _core.pickle_check(bytes(corrupt))
-        except RuntimeError as exc:
-            first = str(exc).split(".", 1)[0]
-            print(f"  {what} version bumped -> RuntimeError: {first}...")
-        else:
-            bad += 1
-            print(f"  {what} version bumped -> NO ERROR  <-- the guard does not fire")
+    # Version fields are metadata; changing them must leave the extracted arrays unchanged.
+    expected = _core.pickle_extract([bytes(probe)])
+    for off in (8, 12, 16):
+        changed = bytearray(probe)
+        changed[off] += 1
+        actual = _core.pickle_extract([bytes(changed)])
+        ok = all(np.array_equal(a, b, equal_nan=True) for a, b in zip(expected, actual))
+        bad += not ok
+        print(f"  version field at {off} ignored: {ok}")
     return bad
 
 

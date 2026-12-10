@@ -447,12 +447,9 @@ static py::tuple pickle_extract(py::sequence pickles) {
                         vec_i(f.bond_s, nb, 1), vec_d(f.bond_d, nb, 1));
 }
 
-//! The import-time drift guard. src/hume/_extract.py hands this one probe pickle at import, so
-//! an RDKit whose MolPickler version differs from the pinned one is an ImportError naming both,
-//! rather than 182 quietly wrong columns.
 static void pickle_check(py::buffer probe) {
   py::buffer_info info = probe.request();
-  molpickle::check_version((const std::uint8_t *)info.ptr, (std::size_t)info.size * info.itemsize);
+  molpickle::check_pickle_header((const std::uint8_t *)info.ptr, (std::size_t)info.size * info.itemsize);
 }
 
 // ============================================================================================
@@ -1831,15 +1828,7 @@ PYBIND11_MODULE(_core, mod) {
           "Per-atom Wildman-Crippen (logP, MR) as (n_atoms, 2). For verification against "
           "rdMolDescriptors._CalcCrippenContribs; blocks() computes this internally.");
 
-  // The pickle path. See src/hume_core/molpickle.h for the supported formats and what the
-  // direct read buys. PICKLE_VERSIONS is a tuple of triples -- more than one RDKit release line
-  // writes a layout this reader accepts.
-  {
-    py::list vs;
-    for (const molpickle::Version &v : molpickle::SUPPORTED)
-      vs.append(py::make_tuple(v.major, v.minor, v.patch));
-    mod.attr("PICKLE_VERSIONS") = py::tuple(vs);
-  }
+  // The direct pickle reader; format-version metadata is not an acceptance gate.
   mod.attr("PICKLE_TABLES_SPEC") = std::string(pickletab::SPEC_SHA256);
   mod.attr("PICKLE_TABLES_RDKIT") = std::string(pickletab::SOURCE_RDKIT);
   mod.def("blocks_from_pickles", &blocks_from_pickles, py::arg("pickles"),
@@ -1850,8 +1839,7 @@ PYBIND11_MODULE(_core, mod) {
           "cpp/verify_molpickle.py's paired comparison against extract(); the fast path does "
           "not build these.");
   mod.def("pickle_check", &pickle_check, py::arg("probe"),
-          "Assert that a pickle's MolPickler format version is the one this reader was written "
-          "against. Raises RuntimeError naming both versions if not.");
+          "Validate the pickle header markers and length without gating on version metadata.");
 
   // Every family that has C++, in one pass over one parse. See all_row() for what is in it and,
   // more importantly, for what is not: Autocorrelation's tenth weight `Z` (52 columns) and the
