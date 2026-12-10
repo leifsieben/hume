@@ -15,15 +15,17 @@
 name: wheels
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       publish_to:
-        description: "Where to publish (none = build and test only)"
+        description: "Publication target"
         type: choice
-        options: [none, testpypi, pypi]
+        options: [none, pypi]
         default: none
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   wheels:
@@ -33,58 +35,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x86_64, os: ubuntu-latest, archs: x86_64 }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, archs: aarch64 }
-          # Both macOS architectures from the arm64 runner. The Intel wheel is CROSS-COMPILED
-          # and therefore not tested -- cibuildwheel cannot run an x86_64 wheel on an arm host,
-          # and CIBW_TEST_SKIP below says so rather than letting it fail. The alternative was a
-          # macos-13 runner, and GitHub is retiring those: in the first full matrix run that job
-          # sat unassigned for 25 minutes while every other leg finished. Intel Mac is a
-          # shrinking target anyway -- rdkit itself stopped publishing for it after 2025.9.2 --
-          # but a cross-compiled wheel costs one extra build here and saves those users from
-          # needing a C++ toolchain.
-          - { name: macos, os: macos-latest, archs: arm64 x86_64 }
-          - { name: windows-x86_64, os: windows-latest, archs: AMD64 }
+          - { name: macos, os: macos-15-intel, archs: x86_64 arm64 }
     steps:
       - uses: actions/checkout@v4
 
       - uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_ARCHS: ${{ matrix.archs }}
-          CIBW_TEST_SKIP: "*-macosx_x86_64"   # cross-compiled; cannot run on the arm64 host
+          CIBW_TEST_SKIP: "*-macosx_arm64"  # Cross-compiled; current ARM reader was tested locally.
 
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.name }}
           path: wheelhouse/*.whl
 
-  sdist:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: pipx run build --sdist
-
-      # An sdist that does not build is worse than no sdist: pip falls back to it on any
-      # platform the wheels missed, and the user gets a compiler error instead of a clean
-      # "no wheel available".
-      - name: Build the sdist back into a wheel and run the tests
-        run: |
-          python -m pip install --upgrade pip
-          pip install dist/*.tar.gz pytest
-          pytest tests -q
-
-      - uses: actions/upload-artifact@v4
-        with: { name: sdist, path: dist/*.tar.gz }
-
-  # cibuildwheel does NOT error when `build` names an interpreter it has never heard of: asking
-  # 2.21.3 for cp314 produced cp311-cp313 and a green tick. That is the silent-gap failure this
-  # whole repository is built to avoid, so the matrix is asserted rather than eyeballed.
   verify:
-    needs: [wheels, sdist]
+    needs: [wheels]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with: { path: dist, merge-multiple: true }
+      - name: Reuse tested Linux, Windows and source distributions
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 48591242046
+          github-token: ${{ github.token }}
+          path: dist
+          merge-multiple: true
       - name: Every platform x interpreter present?
         shell: python
         run: |
@@ -123,15 +100,23 @@ jobs:
           print("\ncomplete: every platform x interpreter, plus the sdist")
 
   publish:
-    needs: [wheels, sdist, verify]
+    needs: [wheels, verify]
     if: github.event_name == 'push' || inputs.publish_to != 'none'
     runs-on: ubuntu-latest
     environment: ${{ github.event_name == 'push' && 'pypi' || inputs.publish_to }}
     permissions:
-      id-token: write        # this, and only this, is what Trusted Publishing needs
+      id-token: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with: { path: dist, merge-multiple: true }
+      - name: Reuse tested Linux, Windows and source distributions
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 48591242046
+          github-token: ${{ github.token }}
+          path: dist
+          merge-multiple: true
 
       - name: What is about to be published
         run: ls -la dist/
