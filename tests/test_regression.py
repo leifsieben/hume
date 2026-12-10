@@ -51,6 +51,9 @@ def _this_platform():
 
 
 def test_values_match(actual, expected):
+    if Chem.rdBase.rdkitVersion != expected["rdkit_version"]:
+        pytest.skip(f"fixture uses RDKit {expected['rdkit_version']}; compare the current reader "
+                    "against the live RDKit API in test_pickle_header.py instead")
     got, want = actual, expected["X"]
     assert got.shape == want.shape
 

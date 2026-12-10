@@ -173,28 +173,15 @@ corpus molecules:
 `threads=1` costs roughly 3x rather than 12x: the per-molecule boundary work does not
 parallelize. Use it when the caller is already parallel across processes.
 
-### RDKit version range
+### RDKit versions
 
-`mol-hume` requires `rdkit>=2024.09.1,<2026.09`, and this is a hard requirement. The library
-reads RDKit's `MolPickler` blob directly — a large part of where the speed comes from — and that
-format is explicitly not a stable API. Outside the measured range `mol-hume` refuses to import
-rather than misparse a molecule into wrong numbers with no symptom.
+`mol-hume` accepts current RDKit releases. Its direct molecule reader does not reject a
+molecule based on MolPickler format-version metadata. It retains bounds and structural checks
+while parsing the actual data.
 
-Within the range the format is checked rather than assumed. RDKit 2026.03 writes a different
-format version from 2025.09 and is accepted because 4,000 corpus molecules pickle to bytes
-differing only in the version triple, and all 1,269 columns over 8,000 molecules come out
-bit-identical. Widening the range for a future release is one command,
-`tools/check_rdkit_release.py`, plus work on the reader if the blobs did change. See
-`docs/MAINTENANCE.md`.
+Descriptor values were verified against RDKit 2025.9.2. RDKit's perceived atom and bond
+properties can change across releases, so pin RDKit when reproducing an existing model.
 
-The upper bound is loose deliberately: it is a courtesy to resolvers, stopping a fresh install
-from picking an RDKit years newer than anything measured, not a claim about 2027. If the pickle
-format does change, `featurize` raises an error naming the installed RDKit and what to do, the
-package still imports, and `featurize_blocks(reader="api")` still works on any RDKit, since it
-goes through the supported Python API.
-
-Values are quoted against RDKit 2025.9.2 specifically. Perceived atom and bond properties drift
-across releases, so a different RDKit inside the range can still move the last digits.
 
 ## Why 1,269 and not 1,539
 
@@ -272,11 +259,11 @@ decision by decision, is in `docs/selection/HUME_Minimal_definition.md`.
 Wheels are built for the platforms RDKit itself ships, since a `mol-hume` wheel for a platform
 with no RDKit wheel could not be imported:
 
-| | CPython 3.10 - 3.14 |
+| | CPython 3.10 - 3.15 |
 | --- | --- |
 | Linux x86_64, aarch64 | manylinux_2_28 |
 | macOS arm64 | 11.0+ |
-| macOS x86_64 | 10.15+, needs `rdkit<=2025.9.2` (RDKit dropped Intel Mac after that) |
+| macOS x86_64 | 10.15+, Python <=3.14, needs `rdkit<=2025.9.2` (RDKit dropped Intel Mac after that) |
 | Windows x86_64 | MSVC |
 
 No musl, no 32-bit, no PyPy: RDKit publishes none of those. The extension links only the C++

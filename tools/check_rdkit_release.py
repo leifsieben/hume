@@ -2,28 +2,9 @@
 
     .venv/bin/python tools/check_rdkit_release.py 2026.09.1
 
-RDKit releases roughly twice a year, and each one is a question this package cannot answer by
-inspection: it reads the MolPickler blob directly, and it computes descriptors from RDKit's
-perceived atom and bond properties. Both can change. This script runs the three checks that
-decide whether the version cap in pyproject.toml can move, in the order that fails cheapest:
-
-    1. PICKLE FORMAT. Probe the version triple the release writes. If it is already in
-       molpickle.h's SUPPORTED set, done. If not, the answer is not automatically "no" -- go to
-       check 2, which is what justified adding 16.3.0.
-
-    2. BLOB EQUIVALENCE. Pickle N corpus molecules under both the reference release and the new
-       one, with this package's exact flags, and compare the bytes. If they differ ONLY in the
-       version triple, the new format is readable by the existing reader and the only change
-       needed is adding the triple to SUPPORTED. If they differ elsewhere, the reader has to be
-       updated and re-verified -- this script will not tell you it is safe.
-
-    3. VALUE EQUIVALENCE, end to end. Compute all 1,269 columns under both releases and compare.
-       This catches the OTHER kind of drift, which has nothing to do with pickles: RDKit
-       changing an aromaticity model, a ring-perception tie-break, a Crippen parameter. Columns
-       can move here even when the pickle is byte-identical.
-
-Nothing is written and nothing is installed into the working environment: each release goes in
-its own throwaway venv, and mol-hume is installed there with --no-deps from a wheel built here.
+This diagnostic compares serialized molecules and descriptor values between two RDKit
+releases. Format-version metadata is reported, not used as an acceptance gate. Differences
+need investigation; they do not by themselves prove the parser is incompatible.
 """
 import argparse
 import json
@@ -69,7 +50,7 @@ import numpy as np, molhume
 from rdkit import RDLogger
 RDLogger.DisableLog('rdApp.*'); warnings.simplefilter('ignore')
 smis = json.load(open(sys.argv[1]))['smiles'][:int(sys.argv[3])]
-np.save(sys.argv[2], molhume.featurize(smis, standardize='none'))
+np.save(sys.argv[2], molhume.featurize(smis, standardize='none', columns='full', fingerprint=False))
 """
 
 
@@ -116,15 +97,6 @@ def main():
         fmt = run([str(py_new), "-c", PICKLE_PROBE]).stdout.strip()
         print(f"      {fmt}")
 
-        sys.path.insert(0, str(ROOT / "src"))
-        try:
-            from molhume import _core
-            supported = {".".join(map(str, v)) for v in _core.PICKLE_VERSIONS}
-        except Exception:
-            supported = set()
-        print(f"      reader supports: {', '.join(sorted(supported)) or '(could not import)'}")
-        known = fmt in supported
-
         print(f"\n[2/3] blob equivalence vs rdkit {args.reference}, {args.n} molecules")
         py_ref = make_env(tmp, args.reference)
         if py_ref is None:
@@ -149,7 +121,6 @@ def main():
         print(f"      byte-identical            {identical}")
         print(f"      differ only in the version {only_version}")
         print(f"      differ ELSEWHERE           {elsewhere}")
-        blob_ok = elsewhere == 0
 
         print(f"\n[3/3] all 1,269 columns vs rdkit {args.reference}, {args.n} molecules")
         wheel_dir = tmp / "wheel"
@@ -185,24 +156,14 @@ def main():
             values_ok = not moved
 
     print("\n" + "=" * 78)
-    if known and values_ok:
-        print(f"  rdkit {args.version} is already supported and produces identical values.")
-        print("  Widen the cap in pyproject.toml if it excludes this release.")
-    elif blob_ok and values_ok:
-        print(f"  rdkit {args.version} writes pickle {fmt}, which this reader does not list, but")
-        print("  the blobs differ only in the version triple and every column is identical.")
-        print(f"  SAFE to add {{{fmt.replace('.', ', ')}}} to SUPPORTED in molpickle.h and widen")
-        print("  the cap. Re-run cpp/verify_molpickle.py on both corpora first.")
-    elif not blob_ok:
-        print(f"  rdkit {args.version} changes the blob in ways beyond the version triple.")
-        print("  The reader must be updated: re-read Code/GraphMol/MolPickler.cpp, then re-run")
-        print("  cpp/verify_molpickle.py and the full verify_*.py suite. NOT safe as-is.")
+    if values_ok:
+        print(f"  rdkit {args.version} produces identical descriptor values.")
     else:
-        print(f"  rdkit {args.version} is readable but MOVES VALUES. That is perception drift,")
-        print("  not a pickle problem. Decide whether to follow it, then regenerate the fixture")
-        print("  with tools/gen_fixture.py and record the moved columns in CHANGELOG.md.")
+        print(f"  rdkit {args.version} changes values or failed to run; inspect the results above.")
+        print("  Compare the reader against the live RDKit API to distinguish parsing problems")
+        print("  from changes in RDKit's perceived properties.")
     print("=" * 78)
-    return 0 if (values_ok and (known or blob_ok)) else 1
+    return 0 if values_ok else 1
 
 
 if __name__ == "__main__":

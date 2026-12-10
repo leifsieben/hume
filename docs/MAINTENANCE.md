@@ -7,50 +7,16 @@ much attention each actually needs, not by how alarming it sounds.
 
 ## 1. RDKit, which is the one that matters
 
-**There are two separate exposures here, and only one of them is gradual.**
+### 1a. The molecule reader
 
-### 1a. The pickle format: a hard wall, not a drift
+The direct reader in `molpickle.h` does not gate on the MolPickler version number. It skips
+that metadata and parses the molecule with bounds, tag and structural checks. There is no
+version allowlist to update when RDKit changes the header version.
 
-`molpickle.h` reads RDKit's `MolPickler` blob **directly** — that is where a large part of the
-speed comes from — and the pickle layout is explicitly not a stable API. The reader is pinned to
-format **16.2.0** and refuses to import against anything else, because a silently misparsed
-pickle is a wrong descriptor with no symptom. Measured, one probe per release:
-
-| rdkit | pickle format | |
-| --- | --- | --- |
-| 2023.09.6 | 15.0.0 | no |
-| 2024.03.6 | 16.1.0 | no |
-| **2024.09.1** | 16.2.0 | **lower bound** |
-| 2025.03.6 | 16.2.0 | yes |
-| 2025.09.2 | 16.2.0 | yes — the exactness numbers are measured here |
-| 2026.03.5 | 16.3.0 | yes — added after measuring, below |
-| 2026.09.x | ? | **upper bound, unmeasured** |
-
-`pyproject.toml` declares `rdkit>=2024.09.1,<2026.09`. Without a cap, `pip install mol-hume` on
-a clean machine resolves whatever RDKit is newest and the package may not import at all. **This
-is the single most likely reason a user cannot install it**, and it is how CI found the problem
-in the first place: CI pins nothing, so the first three-platform run installed RDKit 2026.3.5
-and failed identically on all three.
-
-**A new format is not automatically a "no".** 16.3.0 was added on evidence, not on a reading of
-the diff. The only wire-format change from 16.2.0 is `AtomMonomerInfo` — PDB residue fields moved
-to the base class — and a SMILES-derived molecule never carries it, while one that does (a `Mol`
-read from a PDB file and handed to `featurize`) is rejected by the reader on *both* formats. So
-the changed region is one the reader errors out of before it could misread it. Measured: 4,000
-corpus molecules pickled under both releases differ **only in the version triple**, 0 elsewhere;
-and end to end, all 1,269 columns over 8,000 molecules are **bit-identical**.
-
-**Run the check, do not repeat the investigation.** `tools/check_rdkit_release.py` performs all
-three steps in throwaway venvs and tells you which of four situations you are in:
-
-```bash
-.venv/bin/python tools/check_rdkit_release.py 2026.09.1
-```
-
-If it reports the blobs differ beyond the version triple, the reader genuinely has to be updated:
-re-read `Code/GraphMol/MolPickler.cpp`, update the tag table in `src/hume_core/molpickle.h`, add
-the triple to `SUPPORTED`, and re-run `cpp/verify_molpickle.py` on both corpora plus the full
-`verify_*.py` suite before widening the cap.
+`tests/test_pickle_header.py` compares every extracted atom and bond field, plus the block
+outputs, against the installed RDKit's API over the 200-molecule fixture. CI resolves the
+current RDKit release as well as running the reference version. Genuine format changes should
+be diagnosed from parsing errors or differences in this paired comparison.
 
 ### 1b. Perceived properties: the gradual one
 
@@ -63,8 +29,7 @@ counts as a hydrogen-bond donor. When one changes, this library's output changes
 the same input SMILES, with no code change here.
 
 So the honest statement is not "these values are correct" but **"these values are what RDKit
-2025.9.2 implies"**. Note that this is a *different* constraint from 1a: the range in
-`pyproject.toml` is set by the pickle format, and within that range values can still move
+2025.9.2 implies"**. Note that this is a *different* constraint from 1a: the molecule reader does not freeze these perceptions, so values can still move
 because a perception changed. Measured so far they have not — all 1,269 columns are
 bit-identical between 2025.9.2 and 2026.3.5 over 8,000 molecules — but that is a measurement,
 not a guarantee, and it is what step 3 of `tools/check_rdkit_release.py` re-runs.
