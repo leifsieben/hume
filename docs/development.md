@@ -29,6 +29,6 @@ generators, reference implementations and the larger scientific verification cor
 
 ## Releases
 
-Update the version in `pyproject.toml` and add a concise changelog entry. The `wheels` workflow
+Update the version in `pyproject.toml` and describe the changes in the release notes. The `wheels` workflow
 can build and test without publication through `workflow_dispatch`. A `v*` tag builds the
 release matrix, verifies wheel coverage, and publishes through PyPI Trusted Publishing.
