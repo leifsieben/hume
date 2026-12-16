@@ -1,0 +1,3 @@
+# Optional reference environment for numerical regression tests.
+rdkit==2025.9.2
+numpy==2.4.6

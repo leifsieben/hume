@@ -1,0 +1,62 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.12"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "mol-hume"
+version = "1.1.0"
+description = "Verified molecular descriptor blocks, computed in C++"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+authors = [{ name = "Leif Sieben", email = "leif.sieben@chem.ox.ac.uk" }]
+keywords = ["cheminformatics", "molecular descriptors", "rdkit", "mordred", "qsar"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "rdkit>=2024.09.1"]
+
+[project.urls]
+Repository = "https://github.com/leifsieben/hume"
+Documentation = "https://github.com/leifsieben/hume/blob/main/docs/api.md"
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.scikit-build]
+wheel.packages = ["src/molhume", "src/mol_hume"]
+minimum-version = "0.10"
+
+sdist.exclude = ["*"]
+sdist.include = [
+  "/pyproject.toml", "/CMakeLists.txt", "/README.md", "/LICENSE", "/CHANGELOG.md",
+  "/THIRD_PARTY_NOTICES.md",
+  "/src/molhume/*.py", "/src/mol_hume/*.py",
+  "/src/hume_core/*.h", "/src/hume_core/*.cpp",
+]
+cmake.version = ">=3.15"
+build-dir = "build/{wheel_tag}"
+
+[tool.cibuildwheel]
+build = "cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
+skip = ["*-musllinux*", "*_i686", "pp*", "cp315-macosx_x86_64"]
+test-requires = ["pytest", "rdkit"]
+test-command = "pytest {project}/tests -q"
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+
+[[tool.cibuildwheel.overrides]]
+select = "*-macosx_x86_64"
+inherit.environment = "append"
+environment = { MACOSX_DEPLOYMENT_TARGET = "10.15" }
